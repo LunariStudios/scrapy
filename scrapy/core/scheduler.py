@@ -11,6 +11,7 @@ from warnings import warn
 from twisted.internet.defer import Deferred  # noqa: TC002
 
 from scrapy.exceptions import ScrapyDeprecationWarning
+from scrapy.readiness.integration import ReadinessSchedulerMixin
 from scrapy.spiders import Spider  # noqa: TC001
 from scrapy.utils.job import job_dir
 from scrapy.utils.misc import build_from_crawler, load_object
@@ -143,7 +144,7 @@ class BaseScheduler(metaclass=BaseSchedulerMeta):
         raise NotImplementedError
 
 
-class Scheduler(BaseScheduler):
+class Scheduler(ReadinessSchedulerMixin, BaseScheduler):
     """Default scheduler.
 
     Requests are stored into priority queues
@@ -335,6 +336,9 @@ class Scheduler(BaseScheduler):
         self.spider: Spider = spider
         self.mqs: ScrapyPriorityQueue = self._mq()
         self.dqs: ScrapyPriorityQueue | None = self._dq() if self.dqdir else None
+        # First-party readiness support (parking/resuming/timeout) for
+        # requests that declare ``request.readiness``.
+        self._readiness_open(spider)
         return self.df.open()
 
     def close(self, reason: str) -> Deferred[None] | None:
@@ -342,6 +346,7 @@ class Scheduler(BaseScheduler):
         (1) dump pending requests to disk if there is a disk queue
         (2) return the result of the dupefilter's ``close`` method
         """
+        self._readiness_close()
         if self.dqs is not None:
             state = self.dqs.close()
             assert isinstance(self.dqdir, str)
@@ -361,6 +366,10 @@ class Scheduler(BaseScheduler):
         if not request.dont_filter and self.df.request_seen(request):
             self.df.log(request, self.spider)
             return False
+        # Park the request if it declares unmet readiness requirements;
+        # readiness then owns when it reaches the download queues.
+        if self._readiness_try_park(request):
+            return True
         dqok = self._dqpush(request)
         assert self.stats is not None
         if dqok:
@@ -394,9 +403,31 @@ class Scheduler(BaseScheduler):
 
     def __len__(self) -> int:
         """
-        Return the total amount of enqueued requests
+        Return the total amount of enqueued requests, including requests
+        currently parked by the readiness framework (so the engine does not
+        treat the crawl as finished while readiness work is outstanding).
         """
-        return len(self.dqs) + len(self.mqs) if self.dqs is not None else len(self.mqs)
+        queued = (
+            len(self.dqs) + len(self.mqs) if self.dqs is not None else len(self.mqs)
+        )
+        return queued + self._readiness_pending_count
+
+    def _readiness_accept(self, request: Request) -> None:
+        """Push a request resolved by readiness onto the normal queues.
+
+        Implements the :class:`~scrapy.readiness.ReadinessSchedulerMixin`
+        contract. Skips the dupefilter (the request was already seen when it
+        was first enqueued and parked).
+        """
+        dqok = self._dqpush(request)
+        assert self.stats is not None
+        if dqok:
+            self.stats.inc_value("scheduler/enqueued/disk")
+        else:
+            self._mqpush(request)
+            self.stats.inc_value("scheduler/enqueued/memory")
+        self.stats.inc_value("scheduler/enqueued")
+        self.stats.inc_value("readiness/resumed_count")
 
     def _dqpush(self, request: Request) -> bool:
         if self.dqs is None:

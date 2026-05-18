@@ -25,6 +25,7 @@ from w3lib.url import safe_url_string
 # a workaround for the docs "more than one target found" problem
 import scrapy  # noqa: TC001
 from scrapy.http.headers import Headers
+from scrapy.readiness.config import ReadinessConfig
 from scrapy.utils.curl import curl_to_request_kwargs
 from scrapy.utils.python import to_bytes
 from scrapy.utils.trackref import object_ref
@@ -100,6 +101,7 @@ class Request(object_ref):
         "errback",
         "flags",
         "cb_kwargs",
+        "readiness",
     )
     """A tuple of :class:`str` objects containing the name of all public
     attributes of the class that are also keyword parameters of the
@@ -124,6 +126,7 @@ class Request(object_ref):
         errback: Callable[[Failure], Any] | None = None,
         flags: list[str] | None = None,
         cb_kwargs: dict[str, Any] | None = None,
+        readiness: ReadinessConfig | dict[str, Any] | None = None,
     ) -> None:
         self._encoding: str = encoding  # this one has to be set first
         self.method: str = str(method).upper()
@@ -208,6 +211,21 @@ class Request(object_ref):
         self._meta: dict[str, Any] | None = dict(meta) if meta else None
         self._cb_kwargs: dict[str, Any] | None = dict(cb_kwargs) if cb_kwargs else None
         self.flags: list[str] = [] if flags is None else list(flags)
+
+        #: An optional :class:`~scrapy.readiness.ReadinessConfig` declaring
+        #: prerequisites that must be satisfied before this request is
+        #: downloaded. The :ref:`scheduler <topics-scheduler>` owns evaluating
+        #: it, parking not-ready requests, and resuming them once ready.
+        #:
+        #: Accepts either a :class:`~scrapy.readiness.ReadinessConfig` or its
+        #: serialized ``dict`` form (so it survives scheduler persistence).
+        #: Rebuilding through the serialized form gives an independent copy,
+        #: so ``replace()``/``copy()`` and retries never share mutable config.
+        if isinstance(readiness, ReadinessConfig):
+            readiness = ReadinessConfig.from_state(readiness.to_state())
+        elif isinstance(readiness, dict):
+            readiness = ReadinessConfig.from_state(readiness)
+        self.readiness: ReadinessConfig | None = readiness
 
     @property
     def cb_kwargs(self) -> dict[str, Any]:
@@ -332,6 +350,7 @@ class Request(object_ref):
                 else self.errback
             ),
             "headers": dict(self.headers),
+            "readiness": self.readiness.to_state() if self.readiness else None,
         }
         for attr in self.attributes:
             d.setdefault(attr, getattr(self, attr))
