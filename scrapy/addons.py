@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from scrapy.exceptions import NotConfigured
 from scrapy.utils.conf import build_component_list
@@ -20,7 +20,7 @@ class AddonManager:
 
     def __init__(self, crawler: Crawler) -> None:
         self.crawler: Crawler = crawler
-        self.addons: list[Any] = []
+        self.addons: list[object] = []
 
     def load_settings(self, settings: Settings) -> None:
         """Load add-ons and configurations from a settings object and apply them.
@@ -55,7 +55,7 @@ class AddonManager:
         )
 
     @classmethod
-    def load_pre_crawler_settings(cls, settings: BaseSettings):
+    def load_pre_crawler_settings(cls, settings: BaseSettings) -> None:
         """Update early settings that do not require a crawler instance, such as SPIDER_MODULES.
 
         Similar to the load_settings method, this loads each add-on configured in the
@@ -64,7 +64,7 @@ class AddonManager:
 
         :param settings: The :class:`~scrapy.settings.BaseSettings` object from \
             which to read the early add-on configuration
-        :type settings: :class:`~scrapy.settings.Settings`
+        :type settings: :class:`~scrapy.settings.BaseSettings`
         """
         for clspath in build_component_list(settings["ADDONS"]):
             addoncls = load_object(clspath)

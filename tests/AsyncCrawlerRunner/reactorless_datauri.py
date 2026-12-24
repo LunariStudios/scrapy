@@ -15,17 +15,10 @@ class DataSpider(Spider):
         return {"data": response.text}
 
 
-async def main():
+async def main() -> None:
     configure_logging()
     runner = AsyncCrawlerRunner(
-        settings={
-            "TWISTED_ENABLED": False,
-            "DOWNLOAD_HANDLERS": {
-                "http": None,
-                "https": None,
-                "ftp": None,
-            },
-        }
+        settings={"TWISTED_REACTOR_ENABLED": False, "MEMUSAGE_ENABLED": False}
     )
     await runner.crawl(DataSpider)
 

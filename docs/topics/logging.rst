@@ -4,14 +4,9 @@
 Logging
 =======
 
-.. note::
-    :mod:`scrapy.log` has been deprecated alongside its functions in favor of
-    explicit calls to the Python standard logging. Keep reading to learn more
-    about the new logging system.
-
-Scrapy uses :mod:`logging` for event logging. We'll
-provide some simple examples to get you started, but for more advanced
-use-cases it's strongly suggested to read thoroughly its documentation.
+Scrapy uses :mod:`logging` for event logging. We'll provide some simple
+examples to get you started, but for more advanced use-cases it's strongly
+suggested to read its documentation thoroughly.
 
 Logging works out of the box, and can be configured to some extent with the
 Scrapy settings listed in :ref:`topics-logging-settings`.
@@ -26,8 +21,8 @@ Scrapy from scripts as described in :ref:`run-from-script`.
 Log levels
 ==========
 
-Python's builtin logging defines 5 different levels to indicate the severity of a
-given log message. Here are the standard ones, listed in decreasing order:
+Python's built-in logging defines 5 different levels to indicate the severity
+of a given log message. Here are the standard ones, listed in decreasing order:
 
 1. ``logging.CRITICAL`` - for critical errors (highest severity)
 2. ``logging.ERROR`` - for regular errors
@@ -62,10 +57,10 @@ example, a common practice is to create different loggers for every module).
 These loggers can be configured independently, and they allow hierarchical
 constructions.
 
-The previous examples use the root logger behind the scenes, which is a top level
-logger where all messages are propagated to (unless otherwise specified). Using
-``logging`` helpers is merely a shortcut for getting the root logger
-explicitly, so this is also an equivalent of the last snippets:
+The previous examples use the root logger behind the scenes, which is a
+top-level logger where all messages are propagated to (unless otherwise
+specified). Using ``logging`` helpers is merely a shortcut for getting the root
+logger explicitly, so this is also an equivalent of the last snippets:
 
 .. code-block:: python
 
@@ -85,8 +80,8 @@ You can use a different logger just by getting its name with the
     logger.warning("This is a warning")
 
 Finally, you can ensure having a custom logger for any module you're working on
-by using the ``__name__`` variable, which is populated with current module's
-path:
+by using the ``__name__`` variable, which is populated with the current
+module's path:
 
 .. code-block:: python
 
@@ -123,8 +118,18 @@ instance, which can be accessed and used like this:
         def parse(self, response):
             self.logger.info("Parse function called on %s", response.url)
 
-That logger is created using the Spider's name, but you can use any custom
-Python logger you want. For example:
+That logger is created using the Spider's name, and every message logged
+through it, as well as most messages logged by Scrapy itself while crawling,
+carries a reference to the spider that triggered it. This is useful to tell
+spiders apart when :ref:`running several of them in the same process
+<run-multiple-spiders>`: add ``%(spider)s`` to :setting:`LOG_FORMAT` to
+include the spider name in every log message, e.g.:
+
+.. code-block:: python
+
+    LOG_FORMAT = "%(asctime)s [%(name)s] %(spider)s %(levelname)s: %(message)s"
+
+You can use any custom Python logger you want too. For example:
 
 .. code-block:: python
 
@@ -159,20 +164,7 @@ the settings below.
 Logging settings
 ----------------
 
-These settings can be used to configure the logging:
-
-* :setting:`LOG_FILE`
-* :setting:`LOG_FILE_APPEND`
-* :setting:`LOG_ENABLED`
-* :setting:`LOG_ENCODING`
-* :setting:`LOG_LEVEL`
-* :setting:`LOG_FORMAT`
-* :setting:`LOG_DATEFORMAT`
-* :setting:`LOG_STDOUT`
-* :setting:`LOG_SHORT_NAMES`
-
-The first couple of settings define a destination for log messages. If
-:setting:`LOG_FILE` is set, messages sent through the root logger will be
+If :setting:`LOG_FILE` is set, messages sent through the root logger will be
 redirected to a file named :setting:`LOG_FILE` with encoding
 :setting:`LOG_ENCODING`. If unset and :setting:`LOG_ENABLED` is ``True``, log
 messages will be displayed on the standard error. If :setting:`LOG_FILE` is set
@@ -180,19 +172,83 @@ and :setting:`LOG_FILE_APPEND` is ``False``, the file will be overwritten
 (discarding the output from previous runs, if any). Lastly, if
 :setting:`LOG_ENABLED` is ``False``, there won't be any visible log output.
 
+Set :setting:`LOG_INSTALL_ROOT_HANDLER` to ``False`` to prevent Scrapy from
+installing a root logging handler altogether, e.g. to configure the root
+logger yourself.
+
 :setting:`LOG_LEVEL` determines the minimum level of severity to display, those
 messages with lower severity will be filtered out. It ranges through the
 possible levels listed in :ref:`topics-logging-levels`.
 
-:setting:`LOG_FORMAT` and :setting:`LOG_DATEFORMAT` specify formatting strings
-used as layouts for all messages. Those strings can contain any placeholders
-listed in :ref:`logging's logrecord attributes docs <logrecord-attributes>` and
-:ref:`datetime's strftime and strptime directives <strftime-strptime-behavior>`
-respectively.
-
 If :setting:`LOG_SHORT_NAMES` is set, then the logs will not display the Scrapy
 component that prints the log. It is unset by default, hence logs contain the
 Scrapy component responsible for that log output.
+
+When logging to a terminal, :setting:`LOG_COLOR` colorizes messages by log
+level.
+
+With the default :setting:`LOG_ROOT_FORMATTER`, :setting:`LOG_FORMAT` and
+:setting:`LOG_DATEFORMAT` specify formatting strings used as layouts for all
+messages. Those strings can contain any placeholders listed in :ref:`logging's
+logrecord attributes docs <logrecord-attributes>` and :ref:`datetime's strftime
+and strptime directives <strftime-strptime-behavior>` respectively.
+
+LOG_ROOT_FORMATTER
+~~~~~~~~~~~~~~~~~~
+
+.. versionadded:: 2.20.0
+
+.. setting:: LOG_ROOT_FORMATTER
+
+Default: :class:`~scrapy.LogRootFormatter`
+
+:ref:`Formatter <formatter-objects>` of the root log handler that
+:func:`~scrapy.utils.log.configure_logging` installs. It implements
+:class:`~scrapy.LogRootFormatterProtocol`.
+
+.. note:: This is a :ref:`logging setting <logging-settings>`.
+
+Rotating log files
+------------------
+
+Scrapy's :setting:`LOG_FILE` setting writes logs to a single file. It does not
+rotate log files automatically, but you can use Python's standard
+:mod:`logging.handlers` module when running Scrapy from a script.
+
+For example, to rotate the log file every day:
+
+.. skip: next
+
+.. code-block:: python
+
+    import logging
+    from logging.handlers import TimedRotatingFileHandler
+
+    from scrapy import LogRootFormatter
+    from scrapy.crawler import CrawlerProcess
+    from scrapy.utils.project import get_project_settings
+
+    from myproject.spiders.myspider import MySpider
+
+    settings = get_project_settings()
+    settings.set("LOG_INSTALL_ROOT_HANDLER", False)
+    process = CrawlerProcess(settings)
+
+    handler = TimedRotatingFileHandler(
+        "scrapy.log",
+        when="midnight",
+        backupCount=7,
+        encoding=settings.get("LOG_ENCODING"),
+    )
+    handler.setFormatter(LogRootFormatter(settings))
+
+    root_logger = logging.getLogger()
+    root_logger.setLevel(settings.get("LOG_LEVEL"))
+    root_logger.addHandler(handler)
+
+    process.crawl(MySpider)
+    process.start()
+
 
 Command-line options
 --------------------
@@ -220,10 +276,6 @@ Custom Log Formats
 A custom log format can be set for different actions by extending
 :class:`~scrapy.logformatter.LogFormatter` class and making
 :setting:`LOG_FORMATTER` point to your new class.
-
-.. autoclass:: scrapy.logformatter.LogFormatter
-   :members:
-
 
 .. _topics-logging-advanced-customization:
 
@@ -284,9 +336,8 @@ filter out unwanted messages:
             if match:
                 return False
 
-A project-level filter may be attached to the root
-handler created by Scrapy, this is a wieldy way to
-filter all loggers in different parts of the project
+A project-level filter may be attached to the root handler created by Scrapy.
+This is a useful way to filter all loggers in different parts of the project
 (middlewares, spider, etc.):
 
 .. code-block:: python
@@ -320,10 +371,7 @@ and hide it without affecting other loggers:
 scrapy.utils.log module
 =======================
 
-.. module:: scrapy.utils.log
-   :synopsis: Logging utils
-
-.. autofunction:: configure_logging
+.. autofunction:: scrapy.utils.log.configure_logging
 
     ``configure_logging`` is automatically called when using Scrapy commands
     or :class:`~scrapy.crawler.CrawlerProcess`, but needs to be called explicitly
@@ -349,3 +397,14 @@ scrapy.utils.log module
 
     Refer to :ref:`run-from-script` for more details about using Scrapy this
     way.
+
+API reference
+=============
+
+.. autoclass:: scrapy.LogRootFormatterProtocol
+    :members: __init__
+
+.. autoclass:: scrapy.LogRootFormatter
+
+.. autoclass:: scrapy.logformatter.LogFormatter
+    :members:

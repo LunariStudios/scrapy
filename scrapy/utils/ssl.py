@@ -1,19 +1,26 @@
+# pragma: no file cover
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+import warnings
+from typing import TYPE_CHECKING, Any, cast
 
 import OpenSSL._util as pyOpenSSLutil
-import OpenSSL.SSL
-import OpenSSL.version
 
-from scrapy.utils.python import to_unicode
+from scrapy.exceptions import ScrapyDeprecationWarning
+from scrapy.utils._versions import _get_openssl_version as get_openssl_version
 
 if TYPE_CHECKING:
     from OpenSSL.crypto import X509Name
 
 
+def get_temp_key_info(ssl_object: Any) -> str | None:
+    # A no-op: it read the negotiated ephemeral key through a binding that
+    # cryptography 40.0.0 removed.
+    return None
+
+
 def ffi_buf_to_string(buf: Any) -> str:
-    return to_unicode(pyOpenSSLutil.ffi.string(buf))
+    return cast("str", pyOpenSSLutil.ffi.string(buf).decode())
 
 
 def x509name_to_string(x509name: X509Name) -> str:
@@ -22,46 +29,18 @@ def x509name_to_string(x509name: X509Name) -> str:
     pyOpenSSLutil.lib.X509_NAME_oneline(
         x509name._name, result_buffer, len(result_buffer)
     )
-
     return ffi_buf_to_string(result_buffer)
 
 
-def get_temp_key_info(ssl_object: Any) -> str | None:
-    # adapted from OpenSSL apps/s_cb.c::ssl_print_tmp_key()
-    if not hasattr(pyOpenSSLutil.lib, "SSL_get_server_tmp_key"):
-        # removed in cryptography 40.0.0
-        return None
-    temp_key_p = pyOpenSSLutil.ffi.new("EVP_PKEY **")
-    if not pyOpenSSLutil.lib.SSL_get_server_tmp_key(ssl_object, temp_key_p):
-        return None
-    temp_key = temp_key_p[0]
-    if temp_key == pyOpenSSLutil.ffi.NULL:
-        return None
-    temp_key = pyOpenSSLutil.ffi.gc(temp_key, pyOpenSSLutil.lib.EVP_PKEY_free)
-    key_info = []
-    key_type = pyOpenSSLutil.lib.EVP_PKEY_id(temp_key)
-    if key_type == pyOpenSSLutil.lib.EVP_PKEY_RSA:
-        key_info.append("RSA")
-    elif key_type == pyOpenSSLutil.lib.EVP_PKEY_DH:
-        key_info.append("DH")
-    elif key_type == pyOpenSSLutil.lib.EVP_PKEY_EC:
-        key_info.append("ECDH")
-        ec_key = pyOpenSSLutil.lib.EVP_PKEY_get1_EC_KEY(temp_key)
-        ec_key = pyOpenSSLutil.ffi.gc(ec_key, pyOpenSSLutil.lib.EC_KEY_free)
-        nid = pyOpenSSLutil.lib.EC_GROUP_get_curve_name(
-            pyOpenSSLutil.lib.EC_KEY_get0_group(ec_key)
-        )
-        cname = pyOpenSSLutil.lib.EC_curve_nid2nist(nid)
-        if cname == pyOpenSSLutil.ffi.NULL:
-            cname = pyOpenSSLutil.lib.OBJ_nid2sn(nid)
-        key_info.append(ffi_buf_to_string(cname))
-    else:
-        key_info.append(ffi_buf_to_string(pyOpenSSLutil.lib.OBJ_nid2sn(key_type)))
-    key_info.append(f"{pyOpenSSLutil.lib.EVP_PKEY_bits(temp_key)} bits")
-    return ", ".join(key_info)
+warnings.warn(
+    "The scrapy.utils.ssl module is deprecated.",
+    ScrapyDeprecationWarning,
+    stacklevel=2,
+)
 
-
-def get_openssl_version() -> str:
-    system_openssl_bytes = OpenSSL.SSL.SSLeay_version(OpenSSL.SSL.SSLEAY_VERSION)
-    system_openssl = system_openssl_bytes.decode("ascii", errors="replace")
-    return f"{OpenSSL.version.__version__} ({system_openssl})"
+__all__ = [
+    "ffi_buf_to_string",
+    "get_openssl_version",
+    "get_temp_key_info",
+    "x509name_to_string",
+]

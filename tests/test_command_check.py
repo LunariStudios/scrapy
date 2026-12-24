@@ -4,10 +4,12 @@ import sys
 from io import StringIO
 from typing import TYPE_CHECKING
 from unittest import TestCase
-from unittest.mock import Mock, PropertyMock, call, patch
+from unittest.mock import MagicMock, Mock, PropertyMock, call, patch
+
+import pytest
 
 from scrapy.commands.check import Command, TextTestResult
-from tests.test_commands import TestProjectBase
+from tests.utils.bases.commands import TestProjectBase
 from tests.utils.cmdline import proc
 
 if TYPE_CHECKING:
@@ -21,7 +23,13 @@ class DummyTestCase(TestCase):
 class TestCheckCommand(TestProjectBase):
     spider_name = "check_spider"
 
-    def _write_contract(self, proj_path: Path, contracts: str, parse_def: str) -> None:
+    def _write_contract(
+        self,
+        proj_path: Path,
+        contracts: str,
+        parse_def: str,
+        custom_settings: str = "",
+    ) -> None:
         spider = proj_path / self.project_name / "spiders" / "checkspider.py"
         spider.write_text(
             f"""
@@ -33,12 +41,13 @@ class CheckSpider(scrapy.Spider):
 
     custom_settings = {{
         "DOWNLOAD_DELAY": 0,
+        {custom_settings}
     }}
 
     def parse(self, response, **cb_kwargs):
         \"\"\"
         @url data:,
-        {contracts}
+        {contracts.strip()}
         \"\"\"
         {parse_def}
         """,
@@ -46,13 +55,27 @@ class CheckSpider(scrapy.Spider):
         )
 
     def _test_contract(
-        self, proj_path: Path, contracts: str = "", parse_def: str = "pass"
+        self,
+        proj_path: Path,
+        contracts: str = "",
+        parse_def: str = "pass",
+        use_reactor: bool = True,
+        custom_settings: str = "",
     ) -> None:
-        self._write_contract(proj_path, contracts, parse_def)
-        ret, out, err = proc("check", cwd=proj_path)
+        self._write_contract(proj_path, contracts, parse_def, custom_settings)
+        args = ["check"]
+        if not use_reactor:
+            args += ["-s", "TWISTED_REACTOR_ENABLED=False"]
+        ret, out, err = proc(*args, cwd=proj_path)
         assert "F" not in out
         assert "OK" in err
         assert ret == 0
+
+    def test_bootstrap_failure(self, proj_path: Path) -> None:
+        self._write_contract(proj_path, "", "pass")
+        self._break_bootstrap(proj_path / self.project_name)
+        ret, _, _ = proc("check", cwd=proj_path)
+        assert ret == 1
 
     def test_check_returns_requests_contract(self, proj_path: Path) -> None:
         contracts = """
@@ -62,6 +85,36 @@ class CheckSpider(scrapy.Spider):
         yield scrapy.Request(url='http://next-url.com')
         """
         self._test_contract(proj_path, contracts, parse_def)
+
+    def test_check_no_reactor(self, proj_path: Path) -> None:
+        contracts = """
+        @returns requests 1
+        """
+        parse_def = """
+        yield scrapy.Request(url='http://next-url.com')
+        """
+        self._test_contract(proj_path, contracts, parse_def, use_reactor=False)
+
+    @pytest.mark.parametrize(
+        "settings",
+        [
+            "",
+            "TWISTED_REACTOR_ENABLED = False\n",
+            "FORCE_CRAWLER_PROCESS = True\n",
+        ],
+        ids=["async", "no_reactor", "crawler_process"],
+    )
+    def test_check_crawl_error(self, proj_path: Path, settings: str) -> None:
+        self._write_contract(proj_path, "@returns requests 0", "pass")
+        self._append_settings(
+            proj_path / self.project_name,
+            f"\nEXTENSIONS = {{'nonexistent.module.Extension': 300}}\n{settings}",
+        )
+        ret, _, err = proc("check", cwd=proj_path)
+        assert f"[{self.spider_name}] crawl" in err
+        assert "ModuleNotFoundError" in err
+        assert "FAILED (errors=1)" in err
+        assert ret == 1
 
     def test_check_returns_items_contract(self, proj_path: Path) -> None:
         contracts = """
@@ -81,6 +134,42 @@ class CheckSpider(scrapy.Spider):
             raise Exception("Callback args not set")
         """
         self._test_contract(proj_path, contracts, parse_def)
+
+    def test_check_request_contracts(self, proj_path: Path) -> None:
+        contracts = """
+        @method POST
+        @body field1=value1
+        @header X-Header header value
+        @cookie name value
+        """
+        parse_def = """
+        request = response.request
+        if (
+            request.method != 'POST'
+            or request.body != b'field1=value1'
+            or request.headers['X-Header'] != b'header value'
+            or request.cookies != {'name': 'value'}
+        ):
+            raise Exception("Request arguments not set")
+        """
+        self._test_contract(proj_path, contracts, parse_def)
+
+    def test_check_spider_argument(self, proj_path: Path) -> None:
+        parse_def = """
+        if self.key != 'val':
+            raise Exception("Spider argument not set")
+        """
+        self._write_contract(proj_path, "", parse_def)
+        ret, out, err = proc("check", "-a", "key=val", cwd=proj_path)
+        assert "F" not in out
+        assert "OK" in err
+        assert ret == 0
+
+    def test_check_invalid_spider_argument(self, proj_path: Path) -> None:
+        self._write_contract(proj_path, "", "pass")
+        ret, _, err = proc("check", "-a", "FOO", cwd=proj_path)
+        assert ret == 2
+        assert "Invalid -a value, use -a NAME=VALUE" in err
 
     def test_check_scrapes_contract(self, proj_path: Path) -> None:
         contracts = """
@@ -106,6 +195,51 @@ class CheckSpider(scrapy.Spider):
         """
         self._test_contract(proj_path, contracts, parse_def)
 
+    def test_check_no_item_processing(self, proj_path: Path) -> None:
+        (proj_path / self.project_name / "pipelines.py").write_text(
+            """
+from pathlib import Path
+
+class MarkerPipeline:
+    def open_spider(self, spider):
+        Path("pipeline.txt").touch()
+
+    def process_item(self, item, spider):
+        return item
+""",
+            encoding="utf-8",
+        )
+        self._append_settings(
+            proj_path / self.project_name,
+            """
+FEEDS = {"items.jsonl": {"format": "jsonlines"}}
+""",
+        )
+        contracts = """
+        @returns items 1
+        """
+        parse_def = """
+        yield {'key1': 'val1'}
+        """
+        custom_settings = f'"ITEM_PIPELINES": {{"{self.project_name}.pipelines.MarkerPipeline": 100}},'
+        self._test_contract(
+            proj_path, contracts, parse_def, custom_settings=custom_settings
+        )
+        assert not (proj_path / "items.jsonl").exists()
+        assert not (proj_path / "pipeline.txt").exists()
+
+        ret, _, err = proc(
+            "check",
+            "-s",
+            f'ITEM_PIPELINES={{"{self.project_name}.pipelines.MarkerPipeline": 100}}',
+            "-s",
+            'FEEDS={"items.jsonl": {"format": "jsonlines"}}',
+            cwd=proj_path,
+        )
+        assert ret == 0, err
+        assert (proj_path / "items.jsonl").exists()
+        assert (proj_path / "pipeline.txt").exists()
+
     def test_SCRAPY_CHECK_set(self, proj_path: Path) -> None:
         parse_def = """
         import os
@@ -117,7 +251,7 @@ class CheckSpider(scrapy.Spider):
     def test_printSummary_with_unsuccessful_test_result_without_errors_and_without_failures(
         self,
     ) -> None:
-        result = TextTestResult(Mock(), descriptions=False, verbosity=1)
+        result = TextTestResult(MagicMock(), descriptions=False, verbosity=1)
         start_time = 1.0
         stop_time = 2.0
         result.testsRun = 5
@@ -131,7 +265,7 @@ class CheckSpider(scrapy.Spider):
     def test_printSummary_with_unsuccessful_test_result_with_only_failures(
         self,
     ) -> None:
-        result = TextTestResult(Mock(), descriptions=False, verbosity=1)
+        result = TextTestResult(MagicMock(), descriptions=False, verbosity=1)
         start_time = 1.0
         stop_time = 2.0
         result.testsRun = 5
@@ -142,7 +276,7 @@ class CheckSpider(scrapy.Spider):
             mock_write.assert_called_with(" (failures=1)")
 
     def test_printSummary_with_unsuccessful_test_result_with_only_errors(self) -> None:
-        result = TextTestResult(Mock(), descriptions=False, verbosity=1)
+        result = TextTestResult(MagicMock(), descriptions=False, verbosity=1)
         start_time = 1.0
         stop_time = 2.0
         result.testsRun = 5
@@ -155,7 +289,7 @@ class CheckSpider(scrapy.Spider):
     def test_printSummary_with_unsuccessful_test_result_with_both_failures_and_errors(
         self,
     ) -> None:
-        result = TextTestResult(Mock(), descriptions=False, verbosity=1)
+        result = TextTestResult(MagicMock(), descriptions=False, verbosity=1)
         start_time = 1.0
         stop_time = 2.0
         result.testsRun = 5
@@ -170,7 +304,9 @@ class CheckSpider(scrapy.Spider):
         output = StringIO()
         sys.stdout = output
         cmd = Command()
-        cmd.settings = Mock(getwithbase=Mock(return_value={}))
+        cmd.settings = Mock(
+            get_component_priority_dict_with_base=Mock(return_value={}),
+        )
         cm_cls_mock.return_value = cm_mock = Mock()
         spider_loader_mock = Mock()
         cmd.crawler_process = Mock(spider_loader=spider_loader_mock)
@@ -195,10 +331,14 @@ class CheckSpider(scrapy.Spider):
         self, cm_cls_mock
     ) -> None:
         cmd = Command()
-        cmd.settings = Mock(getwithbase=Mock(return_value={}))
+        cmd.settings = Mock(
+            get_component_priority_dict_with_base=Mock(return_value={}),
+        )
         cm_cls_mock.return_value = cm_mock = Mock()
         spider_loader_mock = Mock()
-        cmd.crawler_process = Mock(spider_loader=spider_loader_mock)
+        cmd.crawler_process = Mock(
+            spider_loader=spider_loader_mock, bootstrap_failed=False
+        )
         spider_name = "FakeSpider"
         spider_cls_mock = Mock()
         spider_loader_mock.load.side_effect = lambda x: {spider_name: spider_cls_mock}[

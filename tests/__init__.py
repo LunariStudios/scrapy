@@ -8,9 +8,6 @@ import os
 import socket
 from pathlib import Path
 
-from twisted import version as TWISTED_VERSION
-from twisted.python.versions import Version
-
 # ignore system-wide proxies for tests
 # which would send requests to a totally unsuspecting server
 # (e.g. because urllib does not fully understand the proxy spec)
@@ -30,9 +27,11 @@ except socket.gaierror:
     NON_EXISTING_RESOLVABLE = False
 
 
+# Hostnames rejected by the idna package but resolvable in practice: the
+# punycode form of an emoji domain (i❤.ws) and a domain with an underscore.
+IDNA_REJECTED_HOSTNAMES = ["xn--i-7iq.ws", "foo_bar.example"]
+
+
 def get_testdata(*paths: str) -> bytes:
     """Return test data"""
     return Path(tests_datadir, *paths).read_bytes()
-
-
-TWISTED_KEEPS_TRACEBACKS = TWISTED_VERSION >= Version("twisted", 24, 10, 0)

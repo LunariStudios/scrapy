@@ -14,20 +14,11 @@ class NoRequestsSpider(Spider):
         yield
 
 
-async def main():
+async def main() -> None:
     configure_logging()
-    runner = AsyncCrawlerRunner(
-        settings={
-            "TWISTED_ENABLED": False,
-            "DOWNLOAD_HANDLERS": {
-                "http": None,
-                "https": None,
-                "ftp": None,
-            },
-        }
-    )
+    runner = AsyncCrawlerRunner(settings={"TWISTED_REACTOR_ENABLED": False})
     await runner.crawl(NoRequestsSpider)
 
 
-install_reactor("twisted.internet.asyncioreactor.AsyncioSelectorReactor")
+install_reactor()
 asyncio.run(main())

@@ -1,5 +1,7 @@
+from __future__ import annotations
+
+import gc
 from io import StringIO
-from time import sleep, time
 from unittest import mock
 
 import pytest
@@ -45,13 +47,13 @@ Bar                                 1   oldest: 0s ago
 
 
 @mock.patch("sys.stdout", new_callable=StringIO)
-def test_print_live_refs_empty(stdout):
+def test_print_live_refs_empty(stdout: StringIO) -> None:
     trackref.print_live_refs()
     assert stdout.getvalue() == "Live References\n\n\n"
 
 
 @mock.patch("sys.stdout", new_callable=StringIO)
-def test_print_live_refs_with_objects(stdout):
+def test_print_live_refs_with_objects(stdout: StringIO) -> None:
     o1 = Foo()  # noqa: F841
     trackref.print_live_refs()
     assert (
@@ -64,23 +66,20 @@ Foo                                 1   oldest: 0s ago\n\n"""
 
 
 def test_get_oldest():
-    o1 = Foo()
-
-    o1_time = time()
-
-    o2 = Bar()
-
-    o3_time = time()
-    if o3_time <= o1_time:
-        sleep(0.01)
-        o3_time = time()
-    if o3_time <= o1_time:
-        pytest.skip("time.time is not precise enough")
-
-    o3 = Foo()  # noqa: F841
+    """Verify that `get_oldest` returns the oldest live instance of a class."""
+    o1, o2, o3 = Foo(), Bar(), Foo()
     assert trackref.get_oldest("Foo") is o1
     assert trackref.get_oldest("Bar") is o2
     assert trackref.get_oldest("XXX") is None
+    del o1
+    assert trackref.get_oldest("Foo") is o3
+
+
+def test_get_oldest_all_dead():
+    o1 = Foo()
+    del o1
+    # Foo is still a key of live_refs, but it no longer tracks any instance.
+    assert trackref.get_oldest("Foo") is None
 
 
 def test_iter_all():
@@ -88,3 +87,14 @@ def test_iter_all():
     o2 = Bar()  # noqa: F841
     o3 = Foo()
     assert set(trackref.iter_all("Foo")) == {o1, o3}
+    assert list(trackref.iter_all("XXX")) == []
+
+
+def test_run_time_classes() -> None:
+    for _ in range(10):
+        base = type("Baz", (trackref.object_ref,), {})
+        base()
+    del base
+    gc.collect()
+    assert not list(trackref.iter_all("Baz"))
+    assert sum(1 for cls in trackref.live_refs if cls.__name__ == "Baz") == 0

@@ -13,16 +13,13 @@ import sys
 import threading
 import traceback
 from pdb import Pdb
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self
 
 from scrapy.utils.engine import format_engine_status
 from scrapy.utils.trackref import format_live_refs
 
 if TYPE_CHECKING:
     from types import FrameType
-
-    # typing.Self requires Python 3.11
-    from typing_extensions import Self
 
     from scrapy.crawler import Crawler
 
@@ -34,8 +31,8 @@ class StackTraceDump:
     def __init__(self, crawler: Crawler):
         self.crawler: Crawler = crawler
         try:
-            signal.signal(signal.SIGUSR2, self.dump_stacktrace)  # type: ignore[attr-defined]
-            signal.signal(signal.SIGQUIT, self.dump_stacktrace)  # type: ignore[attr-defined]
+            signal.signal(signal.SIGUSR2, self.dump_stacktrace)  # type: ignore[attr-defined,unused-ignore]
+            signal.signal(signal.SIGQUIT, self.dump_stacktrace)  # type: ignore[attr-defined,unused-ignore]
         except AttributeError:
             # win32 platforms don't support SIGUSR signals
             pass
@@ -45,7 +42,6 @@ class StackTraceDump:
         return cls(crawler)
 
     def dump_stacktrace(self, signum: int, frame: FrameType | None) -> None:
-        assert self.crawler.engine
         log_args = {
             "stackdumps": self._thread_stacks(),
             "enginestatus": format_engine_status(self.crawler.engine),
@@ -72,7 +68,7 @@ class Debugger:
     def __init__(self) -> None:
         # win32 platforms don't support SIGUSR signals
         with contextlib.suppress(AttributeError):
-            signal.signal(signal.SIGUSR2, self._enter_debugger)  # type: ignore[attr-defined]
+            signal.signal(signal.SIGUSR2, self._enter_debugger)  # type: ignore[attr-defined,unused-ignore]
 
     def _enter_debugger(self, signum: int, frame: FrameType | None) -> None:
         assert frame

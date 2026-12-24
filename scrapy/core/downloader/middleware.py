@@ -8,16 +8,18 @@ from __future__ import annotations
 
 import time
 import warnings
-from functools import wraps
-from typing import TYPE_CHECKING, Any, cast
+from functools import partial, wraps
+from itertools import islice
+from typing import TYPE_CHECKING, Any
+from weakref import WeakSet, finalize
 
 from scrapy import signals
-from scrapy.exceptions import ScrapyDeprecationWarning, _InvalidOutput
-from scrapy.http import Request, Response
+from scrapy.exceptions import CloseSpider, ScrapyDeprecationWarning, _InvalidOutput
+from scrapy.http import BodyFileResponse, Request, Response
 from scrapy.middleware import MiddlewareManager
 from scrapy.utils.conf import build_component_list
 from scrapy.utils.defer import (
-    _defer_sleep_async,
+    _process_pending_io,
     deferred_from_coro,
     ensure_awaitable,
     maybe_deferred_to_future,
@@ -30,26 +32,140 @@ if TYPE_CHECKING:
     from twisted.internet.defer import Deferred
 
     from scrapy import Spider
+    from scrapy.crawler import Crawler
     from scrapy.settings import BaseSettings
 
 
-class DownloaderMiddlewareManager(MiddlewareManager):
+def _get_max_active_size(settings: BaseSettings) -> int:
+    deprecated_priority = settings.getpriority("SCRAPER_SLOT_MAX_ACTIVE_SIZE")
+    priority = settings.getpriority("RESPONSE_MAX_ACTIVE_SIZE")
+    assert deprecated_priority is not None
+    assert priority is not None
+    if deprecated_priority <= 0:
+        return settings.getint("RESPONSE_MAX_ACTIVE_SIZE")
+    if priority >= deprecated_priority:
+        warnings.warn(
+            "The SCRAPER_SLOT_MAX_ACTIVE_SIZE setting is deprecated and is "
+            "being ignored because RESPONSE_MAX_ACTIVE_SIZE is set with an "
+            "equal or higher priority. Remove SCRAPER_SLOT_MAX_ACTIVE_SIZE "
+            "from your settings.",
+            ScrapyDeprecationWarning,
+            stacklevel=2,
+        )
+        return settings.getint("RESPONSE_MAX_ACTIVE_SIZE")
+    warnings.warn(
+        "The SCRAPER_SLOT_MAX_ACTIVE_SIZE setting is deprecated, use "
+        "RESPONSE_MAX_ACTIVE_SIZE instead.",
+        ScrapyDeprecationWarning,
+        stacklevel=2,
+    )
+    return settings.getint("SCRAPER_SLOT_MAX_ACTIVE_SIZE")
+
+
+def _get_response_rough_size(settings: BaseSettings, max_active_size: int) -> int:
+    if settings.get("RESPONSE_ROUGH_SIZE") is not None:
+        return settings.getint("RESPONSE_ROUGH_SIZE")
+    concurrency = settings.getint("CONCURRENT_REQUESTS")
+    if not concurrency:
+        # Unlimited concurrency: there is no bound on the number of in-flight
+        # requests to spread a share of the limit over.
+        return 0
+    # Requests being downloaded, whose response size is unknown, may take up to
+    # a quarter of the limit; the rest is for responses already in memory.
+    return max_active_size // (4 * concurrency)
+
+
+class DownloaderMiddlewareManager(MiddlewareManager):  # pylint: disable=abstract-method
     component_name = "downloader middleware"
+
+    def __init__(self, *middlewares: Any, crawler: Crawler | None = None) -> None:
+        super().__init__(*middlewares, crawler=crawler)
+        assert crawler is not None
+        settings = crawler.settings
+        self._max_active_size: int = _get_max_active_size(settings)
+        self._response_rough_size: int = _get_response_rough_size(
+            settings, self._max_active_size
+        )
+        self._response_active_size = 0
+        self._tracked_responses: WeakSet[Response] = WeakSet()
+        self._rough_active_size = 0
+        self._rough_sizes: dict[Request, int] = {}
+        # Requests sent with ExecutionEngine.download_async(), and the
+        # responses to them, which the downloader limits separately.
+        self._unscheduled_requests: WeakSet[Request] = WeakSet()
+        self._unscheduled_responses: WeakSet[Response] = WeakSet()
+        self._unscheduled_response_active_size = 0
+        self._on_unscheduled_response_release: Callable[[int], object] | None = None
+        self._response_exceptions = settings.getbool(
+            "DOWNLOADER_MIDDLEWARE_RESPONSE_EXCEPTIONS"
+        )
 
     @classmethod
     def _get_mwlist_from_settings(cls, settings: BaseSettings) -> list[Any]:
-        return build_component_list(settings.getwithbase("DOWNLOADER_MIDDLEWARES"))
+        return build_component_list(
+            settings.get_component_priority_dict_with_base("DOWNLOADER_MIDDLEWARES")
+        )
 
     def _add_middleware(self, mw: Any) -> None:
         if hasattr(mw, "process_request"):
             self.methods["process_request"].append(mw.process_request)
             self._check_mw_method_spider_arg(mw.process_request)
-        if hasattr(mw, "process_response"):
-            self.methods["process_response"].appendleft(mw.process_response)
-            self._check_mw_method_spider_arg(mw.process_response)
-        if hasattr(mw, "process_exception"):
-            self.methods["process_exception"].appendleft(mw.process_exception)
-            self._check_mw_method_spider_arg(mw.process_exception)
+        process_response = getattr(mw, "process_response", None)
+        self.methods["process_response"].appendleft(process_response)
+        if process_response is not None:
+            self._check_mw_method_spider_arg(process_response)
+        process_exception = getattr(mw, "process_exception", None)
+        self.methods["process_exception"].appendleft(process_exception)
+        if process_exception is not None:
+            self._check_mw_method_spider_arg(process_exception)
+
+    @property
+    def _total_active_size(self) -> int:
+        return self._response_active_size + self._rough_active_size
+
+    def _rough_size(self, request: Request) -> int:
+        # The body of these responses is written to a file.
+        if request.meta.get("body_file"):
+            return 0
+        return self._response_rough_size
+
+    def _count_rough_size(self, request: Request) -> None:
+        # Counting the same request twice, which concurrent downloads of the
+        # same request object would do, would leak its rough size, since only
+        # one discount call can find it.
+        if request in self._rough_sizes:
+            return
+        size = self._rough_sizes[request] = self._rough_size(request)
+        self._rough_active_size += size
+
+    def _discount_rough_size(self, request: Request) -> None:
+        self._rough_active_size -= self._rough_sizes.pop(request, 0)
+
+    def _count_response_size(self, response: Response, request: Request) -> None:
+        # The actual response size replaces the rough size estimate of its
+        # request.
+        self._discount_rough_size(request)
+        if (
+            isinstance(response, BodyFileResponse)
+            or response in self._tracked_responses
+        ):
+            return
+        self._tracked_responses.add(response)
+        size = len(response.body)
+        self._response_active_size += size
+        unscheduled = request in self._unscheduled_requests
+        if unscheduled:
+            self._unscheduled_responses.add(response)
+            self._unscheduled_response_active_size += size
+        finalize(
+            response,
+            partial(self._discount_response_size, size, unscheduled=unscheduled),
+        )
+
+    def _discount_response_size(self, size: int, *, unscheduled: bool) -> None:
+        self._response_active_size -= size
+        if unscheduled and self._on_unscheduled_response_release is not None:
+            self._on_unscheduled_response_release(size)
 
     def download(
         self,
@@ -75,216 +191,272 @@ class DownloaderMiddlewareManager(MiddlewareManager):
         download_func: Callable[[Request], Coroutine[Any, Any, Response]],
         request: Request,
     ) -> Response | Request:
-        async def process_request(request: Request) -> Response | Request:
-            chain_start_time = time.perf_counter()
-            middlewares_executed: list[str] = []
-            chain_error: BaseException | None = None
-            
-            try:
-                for method in self.methods["process_request"]:
-                    method = cast("Callable", method)
-                    middleware_name = method.__qualname__.split('.')[0] if hasattr(method, '__qualname__') else 'Unknown'
-                    middlewares_executed.append(middleware_name)
-                    
-                    method_start = time.perf_counter()
-                    method_error: BaseException | None = None
-                    try:
-                        if method in self._mw_methods_requiring_spider:
-                            response = await ensure_awaitable(
-                                method(request=request, spider=self._spider),
-                                _warn=global_object_name(method),
-                            )
-                        else:
-                            response = await ensure_awaitable(
-                                method(request=request), _warn=global_object_name(method)
-                            )
-                        if response is not None and not isinstance(
-                            response, (Response, Request)
-                        ):
-                            raise _InvalidOutput(
-                                f"Middleware {method.__qualname__} must return None, Response or "
-                                f"Request, got {response.__class__.__name__}"
-                            )
-                    except BaseException as exc:
-                        method_error = exc
-                        raise
-                    finally:
-                        method_duration = time.perf_counter() - method_start
-                        if self.crawler:
-                            self.crawler.signals.send_catch_log(
-                                signal=signals.middleware_method_complete,
-                                manager_type=self.component_name,
-                                method_name="process_request",
-                                middleware_name=middleware_name,
-                                duration=method_duration,
-                                error=method_error,
-                            )
-                    if response:
-                        return response
-                return await download_func(request)
-            except BaseException as exc:
-                chain_error = exc
-                raise
-            finally:
-                chain_duration = time.perf_counter() - chain_start_time
-                if self.crawler:
-                    self.crawler.signals.send_catch_log(
-                        signal=signals.middleware_chain_complete,
-                        manager=self,
-                        method_name="process_request",
-                        obj=request,
-                        args=(),
-                        middlewares_executed=middlewares_executed,
-                        middleware_count=len(middlewares_executed),
-                        start_time=chain_start_time,
-                        duration=chain_duration,
-                        error=chain_error,
-                    )
-
-        async def process_response(response: Response | Request) -> Response | Request:
-            if response is None:
-                raise TypeError("Received None in process_response")
-            if isinstance(response, Request):
-                return response
-
-            chain_start_time = time.perf_counter()
-            middlewares_executed: list[str] = []
-            chain_error: BaseException | None = None
-            
-            try:
-                for method in self.methods["process_response"]:
-                    method = cast("Callable", method)
-                    middleware_name = method.__qualname__.split('.')[0] if hasattr(method, '__qualname__') else 'Unknown'
-                    middlewares_executed.append(middleware_name)
-                    
-                    method_start = time.perf_counter()
-                    method_error: BaseException | None = None
-                    try:
-                        if method in self._mw_methods_requiring_spider:
-                            response = await ensure_awaitable(
-                                method(request=request, response=response, spider=self._spider),
-                                _warn=global_object_name(method),
-                            )
-                        else:
-                            response = await ensure_awaitable(
-                                method(request=request, response=response),
-                                _warn=global_object_name(method),
-                            )
-                        if not isinstance(response, (Response, Request)):
-                            raise _InvalidOutput(
-                                f"Middleware {method.__qualname__} must return Response or Request, "
-                                f"got {type(response)}"
-                            )
-                    except BaseException as exc:
-                        method_error = exc
-                        raise
-                    finally:
-                        method_duration = time.perf_counter() - method_start
-                        if self.crawler:
-                            self.crawler.signals.send_catch_log(
-                                signal=signals.middleware_method_complete,
-                                manager_type=self.component_name,
-                                method_name="process_response",
-                                middleware_name=middleware_name,
-                                duration=method_duration,
-                                error=method_error,
-                            )
-                    if isinstance(response, Request):
-                        return response
-                return response
-            except BaseException as exc:
-                chain_error = exc
-                raise
-            finally:
-                chain_duration = time.perf_counter() - chain_start_time
-                if self.crawler:
-                    self.crawler.signals.send_catch_log(
-                        signal=signals.middleware_chain_complete,
-                        manager=self,
-                        method_name="process_response",
-                        obj=response,
-                        args=(),
-                        middlewares_executed=middlewares_executed,
-                        middleware_count=len(middlewares_executed),
-                        start_time=chain_start_time,
-                        duration=chain_duration,
-                        error=chain_error,
-                    )
-
-        async def process_exception(exception: Exception) -> Response | Request:
-            chain_start_time = time.perf_counter()
-            middlewares_executed: list[str] = []
-            chain_error: BaseException | None = None
-            
-            try:
-                for method in self.methods["process_exception"]:
-                    method = cast("Callable", method)
-                    middleware_name = method.__qualname__.split('.')[0] if hasattr(method, '__qualname__') else 'Unknown'
-                    middlewares_executed.append(middleware_name)
-                    
-                    method_start = time.perf_counter()
-                    method_error: BaseException | None = None
-                    try:
-                        if method in self._mw_methods_requiring_spider:
-                            response = await ensure_awaitable(
-                                method(
-                                    request=request, exception=exception, spider=self._spider
-                                ),
-                                _warn=global_object_name(method),
-                            )
-                        else:
-                            response = await ensure_awaitable(
-                                method(request=request, exception=exception),
-                                _warn=global_object_name(method),
-                            )
-                        if response is not None and not isinstance(
-                            response, (Response, Request)
-                        ):
-                            raise _InvalidOutput(
-                                f"Middleware {method.__qualname__} must return None, Response or "
-                                f"Request, got {type(response)}"
-                            )
-                    except BaseException as exc:
-                        method_error = exc
-                        raise
-                    finally:
-                        method_duration = time.perf_counter() - method_start
-                        if self.crawler:
-                            self.crawler.signals.send_catch_log(
-                                signal=signals.middleware_method_complete,
-                                manager_type=self.component_name,
-                                method_name="process_exception",
-                                middleware_name=middleware_name,
-                                duration=method_duration,
-                                error=method_error,
-                            )
-                    if response:
-                        return response
-                raise exception
-            except BaseException as exc:
-                chain_error = exc
-                raise
-            finally:
-                chain_duration = time.perf_counter() - chain_start_time
-                if self.crawler:
-                    self.crawler.signals.send_catch_log(
-                        signal=signals.middleware_chain_complete,
-                        manager=self,
-                        method_name="process_exception",
-                        obj=request,
-                        args=(),
-                        middlewares_executed=middlewares_executed,
-                        middleware_count=len(middlewares_executed),
-                        start_time=chain_start_time,
-                        duration=chain_duration,
-                        error=chain_error,
-                    )
 
         try:
-            result: Response | Request = await process_request(request)
+            result: Response | Request = await self._process_request(
+                request, download_func
+            )
         except Exception as ex:
-            await _defer_sleep_async()
+            await _process_pending_io()
             # either returns a request or response (which we pass to process_response())
             # or reraises the exception
-            result = await process_exception(ex)
-        return await process_response(result)
+            result, _ = await self._process_exception(ex, request)
+        return await self._process_response(result, request)
+
+    def _emit_middleware_method(
+        self, method_name: str, middleware_name: str, duration: float,
+        error: BaseException | None,
+    ) -> None:
+        if self.crawler:
+            self.crawler.signals.send_catch_log(
+                signal=signals.middleware_method_complete,
+                manager_type=self.component_name,
+                method_name=method_name,
+                middleware_name=middleware_name,
+                duration=duration,
+                error=error,
+            )
+
+    def _emit_chain_complete(
+        self, method_name: str, obj: Any, middlewares_executed: list[str],
+        start_time: float, error: BaseException | None,
+    ) -> None:
+        if self.crawler:
+            self.crawler.signals.send_catch_log(
+                signal=signals.middleware_chain_complete,
+                manager=self,
+                method_name=method_name,
+                obj=obj,
+                args=(),
+                middlewares_executed=middlewares_executed,
+                middleware_count=len(middlewares_executed),
+                start_time=start_time,
+                duration=time.perf_counter() - start_time,
+                error=error,
+            )
+
+    def _handle_mw_method(self, method: Callable[..., Any], **kwargs: Any) -> Any:
+        if method in self._mw_methods_requiring_spider:
+            kwargs["spider"] = self._spider
+
+        return method(**kwargs)
+
+    async def _process_request(
+        self,
+        request: Request,
+        download_func: Callable[[Request], Coroutine[Any, Any, Response]],
+    ) -> Response | Request:
+        chain_start_time = time.perf_counter()
+        middlewares_executed: list[str] = []
+        chain_error: BaseException | None = None
+        try:
+            for method in self.methods["process_request"]:
+                assert method is not None
+                middleware_name = (
+                    method.__qualname__.split('.')[0]
+                    if hasattr(method, "__qualname__") else "Unknown"
+                )
+                middlewares_executed.append(middleware_name)
+                method_start = time.perf_counter()
+                method_error: BaseException | None = None
+                try:
+                    response = await ensure_awaitable(
+                        self._handle_mw_method(method, request=request),
+                        _warn=global_object_name(method),
+                    )
+                    if response is not None and not isinstance(response, (Response, Request)):
+                        raise _InvalidOutput(
+                            f"Middleware {method.__qualname__} must return None, Response or "
+                            f"Request, got {response.__class__.__name__}"
+                        )
+                except BaseException as exc:
+                    method_error = exc
+                    raise
+                finally:
+                    self._emit_middleware_method(
+                        "process_request", middleware_name,
+                        time.perf_counter() - method_start, method_error,
+                    )
+                if response:
+                    if isinstance(response, Response):
+                        self._count_response_size(response, request)
+                    return response
+            response = await download_func(request)
+            if response is not None:
+                self._count_response_size(response, request)
+            return response
+        except BaseException as exc:
+            chain_error = exc
+            raise
+        finally:
+            self._emit_chain_complete(
+                "process_request", request, middlewares_executed,
+                chain_start_time, chain_error,
+            )
+
+    async def _process_response(
+        self, response: Response | Request, request: Request, index: int = 0
+    ) -> Response | Request:
+        if response is None:
+            raise TypeError("Received None in process_response")
+
+        chain_start_time = time.perf_counter()
+        middlewares_executed: list[str] = []
+        chain_error: BaseException | None = None
+        try:
+            methods = self.methods["process_response"]
+            while index < len(methods):
+                if isinstance(response, Request):
+                    return response
+                method = methods[index]
+                index += 1
+                if method is None:
+                    continue
+                middleware_name = (
+                    method.__qualname__.split('.')[0]
+                    if hasattr(method, "__qualname__") else "Unknown"
+                )
+                middlewares_executed.append(middleware_name)
+                method_start = time.perf_counter()
+                method_error: BaseException | None = None
+                try:
+                    result = await ensure_awaitable(
+                        self._handle_mw_method(method, request=request, response=response),
+                        _warn=global_object_name(method),
+                    )
+                    if not isinstance(result, (Response, Request)):
+                        raise _InvalidOutput(
+                            f"Middleware {method.__qualname__} must return Response or Request, "
+                            f"got {type(result)}"
+                        )
+                except BaseException as ex:
+                    method_error = ex
+                    self._emit_middleware_method(
+                        "process_response", middleware_name,
+                        time.perf_counter() - method_start, method_error,
+                    )
+                    if not self._response_exceptions:
+                        # CloseSpider closes the spider either way, it never
+                        # reaches process_exception().
+                        if not isinstance(ex, CloseSpider):
+                            self._warn_response_exception(method, ex, index)
+                        raise
+                    response, index = await self._process_exception(ex, request, index)
+                    continue
+                finally:
+                    if method_error is None:
+                        self._emit_middleware_method(
+                            "process_response", middleware_name,
+                            time.perf_counter() - method_start, None,
+                        )
+                response = result
+                if isinstance(response, Response):
+                    self._count_response_size(response, request)
+            return response
+        except BaseException as exc:
+            chain_error = exc
+            raise
+        finally:
+            self._emit_chain_complete(
+                "process_response", response, middlewares_executed,
+                chain_start_time, chain_error,
+            )
+
+    def _warn_response_exception(
+        self, method: Callable[..., Any], exception: Exception, index: int
+    ) -> None:
+        """Warn that *exception*, raised by the process_response() *method* of a
+        downloader middleware, will go to the process_exception() methods from
+        *index* on once DOWNLOADER_MIDDLEWARE_RESPONSE_EXCEPTIONS is mandatory.
+
+        Warn about nothing when all those methods are Scrapy's own: they are
+        nothing for users to review, and RetryMiddleware, the one that acts on
+        these exceptions, still lets them reach the request errback once
+        retries are exhausted.
+        """
+        targets = [
+            global_object_name(target)
+            for target in islice(self.methods["process_exception"], index, None)
+            if target is not None and not target.__module__.startswith("scrapy.")
+        ]
+        if not targets:
+            return
+        warnings.warn(
+            f"{global_object_name(method)} raised"
+            f" {global_object_name(type(exception))}. In a future Scrapy version,"
+            " exceptions raised by the process_response() method of a downloader"
+            " middleware will be passed to the process_exception() method of the"
+            " downloader middlewares that have not processed the response yet,"
+            " instead of reaching the request errback directly. Before setting the"
+            " DOWNLOADER_MIDDLEWARE_RESPONSE_EXCEPTIONS setting to True to get"
+            " that behavior now, make sure that this exception is handled as"
+            " intended by the following methods, e.g. that an IgnoreRequest"
+            " exception raised to drop a response is not retried:"
+            f" {', '.join(targets)}.",
+            ScrapyDeprecationWarning,
+            stacklevel=2,
+        )
+
+    async def _process_exception(
+        self, exception: Exception, request: Request, index: int = 0
+    ) -> tuple[Response | Request, int]:
+        """Let middlewares handle *exception*, starting at *index*.
+
+        Return the result of the middleware that handled it and the index of
+        the next middleware, or reraise *exception* if none handled it.
+        """
+        # CloseSpider asks the engine to close the spider, it is not a download
+        # error for middlewares to recover from.
+        if isinstance(exception, CloseSpider):
+            raise exception
+
+        chain_start_time = time.perf_counter()
+        middlewares_executed: list[str] = []
+        chain_error: BaseException | None = None
+        try:
+            methods = self.methods["process_exception"]
+            while index < len(methods):
+                method = methods[index]
+                index += 1
+                if method is None:
+                    continue
+                middleware_name = (
+                    method.__qualname__.split('.')[0]
+                    if hasattr(method, "__qualname__") else "Unknown"
+                )
+                middlewares_executed.append(middleware_name)
+                method_start = time.perf_counter()
+                method_error: BaseException | None = None
+                try:
+                    response = await ensure_awaitable(
+                        self._handle_mw_method(
+                            method, request=request, exception=exception
+                        ),
+                        _warn=global_object_name(method),
+                    )
+                    if response is not None and not isinstance(response, (Response, Request)):
+                        raise _InvalidOutput(
+                            f"Middleware {method.__qualname__} must return None, Response or "
+                            f"Request, got {type(response)}"
+                        )
+                except BaseException as exc:
+                    method_error = exc
+                    raise
+                finally:
+                    self._emit_middleware_method(
+                        "process_exception", middleware_name,
+                        time.perf_counter() - method_start, method_error,
+                    )
+                if response:
+                    if isinstance(response, Response):
+                        self._count_response_size(response, request)
+                    return response, index
+            raise exception
+        except BaseException as exc:
+            chain_error = exc
+            raise
+        finally:
+            self._emit_chain_complete(
+                "process_exception", request, middlewares_executed,
+                chain_start_time, chain_error,
+            )

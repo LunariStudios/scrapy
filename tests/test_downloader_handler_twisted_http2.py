@@ -2,34 +2,47 @@
 
 from __future__ import annotations
 
-import json
+import sys
 from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock
 
 import pytest
-from testfixtures import LogCapture
+from twisted.internet.defer import Deferred, DeferredList
 from twisted.web.http import H2_ENABLED
 
-from scrapy.exceptions import UnsupportedURLSchemeError
+from scrapy import Spider
+from scrapy.crawler import Crawler
+from scrapy.exceptions import (
+    DownloadFailedError,
+    NotConfigured,
+    UnsupportedURLSchemeError,
+)
 from scrapy.http import Request
-from scrapy.utils.defer import deferred_f_from_coro_f, maybe_deferred_to_future
-from tests.test_downloader_handlers_http_base import (
+from scrapy.utils.defer import deferred_from_coro, maybe_deferred_to_future
+from scrapy.utils.misc import build_from_crawler
+from scrapy.utils.test import get_crawler
+from tests.utils.bases.download_handlers_http import (
     TestHttpProxyBase,
-    TestHttps11Base,
+    TestHttpsBase,
     TestHttpsCustomCiphersBase,
     TestHttpsInvalidDNSIdBase,
     TestHttpsInvalidDNSPatternBase,
+    TestHttpsTLSVersionBase,
     TestHttpsWrongHostnameBase,
     TestHttpWithCrawlerBase,
+    TestMitmProxyBase,
+    TestRealWebsiteBase,
+    TestSimpleHttpsBase,
 )
+from tests.utils.decorators import coroutine_test
 
 if TYPE_CHECKING:
     from scrapy.core.downloader.handlers import DownloadHandlerProtocol
     from tests.mockserver.http import MockServer
-    from tests.mockserver.proxy_echo import ProxyEchoMockServer
 
 
 pytestmark = [
-    pytest.mark.requires_reactor,
+    pytest.mark.requires_reactor,  # H2DownloadHandler requires a reactor
     pytest.mark.skipif(
         not H2_ENABLED, reason="HTTP/2 support in Twisted is not enabled"
     ),
@@ -37,6 +50,8 @@ pytestmark = [
 
 
 class H2DownloadHandlerMixin:
+    handler_supports_partial_response_on_timeout = True
+
     @property
     def download_handler_cls(self) -> type[DownloadHandlerProtocol]:
         # the import can fail when H2_ENABLED is False
@@ -46,54 +61,49 @@ class H2DownloadHandlerMixin:
 
         return H2DownloadHandler
 
+    @property
+    def settings_dict(self) -> dict[str, Any] | None:
+        return {
+            "DOWNLOAD_HANDLERS": {
+                "http": None,
+                "https": "scrapy.core.downloader.handlers.http2.H2DownloadHandler",
+            }
+        }
 
-class TestHttps2(H2DownloadHandlerMixin, TestHttps11Base):
-    HTTP2_DATALOSS_SKIP_REASON = "Content-Length mismatch raises InvalidBodyLengthError"
 
-    @deferred_f_from_coro_f
+def test_not_configured_without_reactor() -> None:
+    from scrapy.core.downloader.handlers.http2 import H2DownloadHandler  # noqa: PLC0415
+
+    crawler = Crawler(Spider, {"TWISTED_REACTOR_ENABLED": False})
+    with pytest.raises(NotConfigured):
+        build_from_crawler(H2DownloadHandler, crawler)
+
+
+def test_pool_keeps_newer_connection() -> None:
+    from scrapy.core._http2.agent import H2ConnectionPool  # noqa: PLC0415
+
+    pool = H2ConnectionPool(get_crawler())
+    key = (b"https", b"example.com", 443, None)
+    old, new = Mock(), Mock()
+    old_lost: Deferred[None] = Deferred()
+    pool.put_connection(old, key, old_lost)
+    pool.put_connection(new, key, Deferred())
+    old_lost.callback(None)
+    assert pool._connections[key] is new
+
+
+class TestHttp2(H2DownloadHandlerMixin, TestHttpsBase):
+    http2 = True
+    handler_supports_body_file = False
+
+    @coroutine_test
     async def test_protocol(self, mockserver: MockServer) -> None:
-        request = Request(
-            mockserver.url("/host", is_secure=self.is_secure), method="GET"
-        )
+        request = Request(mockserver.url("/host", is_secure=self.is_secure))
         async with self.get_dh() as download_handler:
             response = await download_handler.download_request(request)
         assert response.protocol == "h2"
 
-    def test_download_cause_data_loss(self) -> None:  # type: ignore[override]
-        pytest.skip(self.HTTP2_DATALOSS_SKIP_REASON)
-
-    def test_download_cause_data_loss_double_warning(self) -> None:  # type: ignore[override]
-        pytest.skip(self.HTTP2_DATALOSS_SKIP_REASON)
-
-    def test_download_allow_data_loss(self) -> None:  # type: ignore[override]
-        pytest.skip(self.HTTP2_DATALOSS_SKIP_REASON)
-
-    def test_download_allow_data_loss_via_setting(self) -> None:  # type: ignore[override]
-        pytest.skip(self.HTTP2_DATALOSS_SKIP_REASON)
-
-    def test_download_conn_failed(self) -> None:  # type: ignore[override]
-        # Unlike HTTP11DownloadHandler which raises it from download_request()
-        # (without any special handling), here ConnectionRefusedError (raised in
-        # twisted.internet.endpoints.startConnectionAttempts()) bubbles up as
-        # an unhandled exception in a Deferred and the handler waits until
-        # DOWNLOAD_TIMEOUT.
-        pytest.skip("The handler doesn't properly reraise ConnectionRefusedError")
-
-    def test_download_conn_lost(self) -> None:  # type: ignore[override]
-        pytest.skip(self.HTTP2_DATALOSS_SKIP_REASON)
-
-    def test_download_conn_aborted(self) -> None:  # type: ignore[override]
-        pytest.skip(self.HTTP2_DATALOSS_SKIP_REASON)
-
-    def test_download_dns_error(self) -> None:  # type: ignore[override]
-        # Unlike HTTP11DownloadHandler which raises it from download_request()
-        # (without any special handling), here DNSLookupError (raised in
-        # twisted.internet.endpoints.startConnectionAttempts()) bubbles up as
-        # an unhandled exception in a Deferred and the handler waits until
-        # DOWNLOAD_TIMEOUT.
-        pytest.skip("The handler doesn't properly reraise DNSLookupError")
-
-    @deferred_f_from_coro_f
+    @coroutine_test
     async def test_concurrent_requests_same_domain(
         self, mockserver: MockServer
     ) -> None:
@@ -107,8 +117,25 @@ class TestHttps2(H2DownloadHandlerMixin, TestHttps11Base):
             response2 = await download_handler.download_request(request2)
             assert response2.headers["Content-Length"] == b"79"
 
+    @coroutine_test
+    async def test_parallel_requests_same_domain(self, mockserver: MockServer) -> None:
+        url = mockserver.url("/connection-id", is_secure=self.is_secure)
+        async with self.get_dh() as download_handler:
+            results = await maybe_deferred_to_future(
+                DeferredList(
+                    [
+                        deferred_from_coro(download_handler.download_request(request))
+                        for request in (Request(url), Request(url))
+                    ],
+                    fireOnOneErrback=True,
+                )
+            )
+        # the second request waited for the connection that the first one was
+        # opening instead of opening a second one
+        assert len({response.text for _, response in results}) == 1
+
     @pytest.mark.xfail(reason="https://github.com/python-hyper/h2/issues/1247")
-    @deferred_f_from_coro_f
+    @coroutine_test
     async def test_connect_request(self, mockserver: MockServer) -> None:
         request = Request(
             mockserver.url("/file", is_secure=self.is_secure), method="CONNECT"
@@ -117,97 +144,93 @@ class TestHttps2(H2DownloadHandlerMixin, TestHttps11Base):
             response = await download_handler.download_request(request)
         assert response.body == b""
 
-    @deferred_f_from_coro_f
-    async def test_custom_content_length_good(self, mockserver: MockServer) -> None:
-        request = Request(mockserver.url("/contentlength", is_secure=self.is_secure))
-        custom_content_length = str(len(request.body))
-        request.headers["Content-Length"] = custom_content_length
-        async with self.get_dh() as download_handler:
-            response = await download_handler.download_request(request)
-        assert response.text == custom_content_length
-
-    @deferred_f_from_coro_f
+    @coroutine_test
     async def test_custom_content_length_bad(self, mockserver: MockServer) -> None:
         request = Request(mockserver.url("/contentlength", is_secure=self.is_secure))
-        actual_content_length = str(len(request.body))
-        bad_content_length = str(len(request.body) + 1)
-        request.headers["Content-Length"] = bad_content_length
+        request.headers["Content-Length"] = str(len(request.body) + 1)
         async with self.get_dh() as download_handler:
-            with LogCapture() as log:
-                response = await download_handler.download_request(request)
-        assert response.text == actual_content_length
-        log.check_present(
-            (
-                "scrapy.core.http2.stream",
-                "WARNING",
-                f"Ignoring bad Content-Length header "
-                f"{bad_content_length!r} of request {request}, sending "
-                f"{actual_content_length!r} instead",
-            )
-        )
+            with pytest.raises(DownloadFailedError):
+                await download_handler.download_request(request)
 
-    @deferred_f_from_coro_f
-    async def test_duplicate_header(self, mockserver: MockServer) -> None:
-        request = Request(mockserver.url("/echo", is_secure=self.is_secure))
-        header, value1, value2 = "Custom-Header", "foo", "bar"
-        request.headers.appendlist(header, value1)
-        request.headers.appendlist(header, value2)
+    @coroutine_test
+    async def test_download_405_data(self, mockserver: MockServer) -> None:
+        """Servers without HTTP/2 support answer the connection preface with a
+        405 status line, which this handler reports as a download failure
+        instead of waiting for frames that never arrive."""
+        request = Request(mockserver.url("/h2-no-support", is_secure=self.is_secure))
+        async with self.get_dh() as download_handler:
+            with pytest.raises(DownloadFailedError, match="405 Method Not Allowed"):
+                await download_handler.download_request(request)
+
+    @coroutine_test
+    async def test_download_plain_http(self, mockserver: MockServer) -> None:
+        request = Request(mockserver.url("/text"))
+        async with self.get_dh() as download_handler:
+            with pytest.raises(UnsupportedURLSchemeError):
+                await download_handler.download_request(request)
+
+    @coroutine_test
+    async def test_download_proxy(self, mockserver: MockServer) -> None:
+        request = Request(
+            mockserver.url("/text", is_secure=self.is_secure),
+            meta={"proxy": "https://example.com:8080"},
+        )
+        async with self.get_dh() as download_handler:
+            with pytest.raises(NotImplementedError):
+                await download_handler.download_request(request)
+
+    @coroutine_test
+    async def test_download_pushed_stream(self, mockserver: MockServer) -> None:
+        """Pushed responses are ignored."""
+        request = Request(mockserver.url("/h2-push", is_secure=self.is_secure))
         async with self.get_dh() as download_handler:
             response = await download_handler.download_request(request)
-        assert json.loads(response.text)["headers"][header] == [value1, value2]
+        assert response.body == b"Works"
 
 
-class TestHttps2WrongHostname(H2DownloadHandlerMixin, TestHttpsWrongHostnameBase):
+class TestSimpleHttp2(H2DownloadHandlerMixin, TestSimpleHttpsBase):
     pass
 
 
-class TestHttps2InvalidDNSId(H2DownloadHandlerMixin, TestHttpsInvalidDNSIdBase):
+class TestHttp2WrongHostname(H2DownloadHandlerMixin, TestHttpsWrongHostnameBase):
     pass
 
 
-class TestHttps2InvalidDNSPattern(
+class TestHttp2InvalidDNSId(H2DownloadHandlerMixin, TestHttpsInvalidDNSIdBase):
+    pass
+
+
+class TestHttp2InvalidDNSPattern(
     H2DownloadHandlerMixin, TestHttpsInvalidDNSPatternBase
 ):
     pass
 
 
-class TestHttps2CustomCiphers(H2DownloadHandlerMixin, TestHttpsCustomCiphersBase):
+class TestHttp2CustomCiphers(H2DownloadHandlerMixin, TestHttpsCustomCiphersBase):
     pass
 
 
-class TestHttp2WithCrawler(TestHttpWithCrawlerBase):
-    """HTTP 2.0 test case with MockServer"""
+class TestHttp2TLSVersion(H2DownloadHandlerMixin, TestHttpsTLSVersionBase):
+    pass
 
+
+class TestHttp2WithCrawler(H2DownloadHandlerMixin, TestHttpWithCrawlerBase):
+    is_secure = True
+
+
+@pytest.mark.skip(reason="Proxy support is not implemented yet")
+class TestHttp2Proxy(H2DownloadHandlerMixin, TestHttpProxyBase):
+    is_secure = True
+
+
+@pytest.mark.skip(reason="Proxy support is not implemented yet")
+@pytest.mark.requires_mitmproxy
+class TestMitmProxy(H2DownloadHandlerMixin, TestMitmProxyBase):
+    pass
+
+
+@pytest.mark.requires_internet
+class TestRealWebsite(H2DownloadHandlerMixin, TestRealWebsiteBase):
     @property
-    def settings_dict(self) -> dict[str, Any] | None:
-        return {
-            "DOWNLOAD_HANDLERS": {
-                "http": None,
-                "https": "scrapy.core.downloader.handlers.http2.H2DownloadHandler",
-            }
-        }
-
-    is_secure = True
-
-
-class TestHttps2Proxy(H2DownloadHandlerMixin, TestHttpProxyBase):
-    is_secure = True
-    expected_http_proxy_request_body = b"/"
-
-    @deferred_f_from_coro_f
-    async def test_download_with_proxy_https_timeout(
-        self, proxy_mockserver: ProxyEchoMockServer
-    ) -> None:
-        with pytest.raises(NotImplementedError):
-            await maybe_deferred_to_future(
-                super().test_download_with_proxy_https_timeout(proxy_mockserver)  # type: ignore[arg-type]
-            )
-
-    @deferred_f_from_coro_f
-    async def test_download_with_proxy_without_http_scheme(
-        self, proxy_mockserver: ProxyEchoMockServer
-    ) -> None:
-        with pytest.raises(UnsupportedURLSchemeError):
-            await maybe_deferred_to_future(
-                super().test_download_with_proxy_without_http_scheme(proxy_mockserver)  # type: ignore[arg-type]
-            )
+    def platform_cert_store_works(self) -> bool:
+        return sys.platform != "win32"

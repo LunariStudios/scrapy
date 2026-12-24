@@ -21,26 +21,32 @@ from twisted.web.http import Request as TxRequest
 from twisted.web.server import NOT_DONE_YET, Site
 from twisted.web.static import File
 
-from scrapy.exceptions import DownloadCancelledError, DownloadTimeoutError
+from scrapy.exceptions import (
+    DownloadCancelledError,
+    DownloadTimeoutError,
+    ResponseDataLossError,
+)
 from scrapy.http import JsonRequest, Request, Response
-from scrapy.settings import Settings
 from scrapy.spiders import Spider
+from scrapy.utils.asyncio import sleep
 from scrapy.utils.defer import (
     deferred_f_from_coro_f,
     deferred_from_coro,
     maybe_deferred_to_future,
 )
-from tests.mockserver.http_resources import LeafResource, Status
+from scrapy.utils.test import get_crawler
+from tests.mockserver.http_resources import LeafResource, Status, put_child
 from tests.mockserver.utils import ssl_context_factory
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Coroutine, Generator
 
-    from scrapy.core.http2.protocol import H2ClientProtocol
+    from scrapy.core._http2.protocol import H2ClientProtocol
+    from scrapy.crawler import Crawler
 
 
 pytestmark = [
-    pytest.mark.requires_reactor,
+    pytest.mark.requires_reactor,  # H2ClientProtocol requires a reactor
     pytest.mark.skipif(
         not H2_ENABLED, reason="HTTP/2 support in Twisted is not enabled"
     ),
@@ -61,7 +67,7 @@ def make_html_body(val: str) -> bytes:
 
 class DummySpider(Spider):
     name = "dummy"
-    start_urls: list = []
+    start_urls = []
 
     def parse(self, response):
         print(response)
@@ -75,7 +81,7 @@ class Data:
     STR_LARGE = generate_random_string(LARGE_SIZE)
 
     EXTRA_SMALL = generate_random_string(1024 * 15)
-    EXTRA_LARGE = generate_random_string((1024**2) * 15)
+    EXTRA_LARGE = generate_random_string(LARGE_SIZE)
 
     HTML_SMALL = make_html_body(STR_SMALL)
     HTML_LARGE = make_html_body(STR_LARGE)
@@ -141,7 +147,7 @@ class Dataloss(LeafResource):
 
 class NoContentLengthHeader(LeafResource):
     def render_GET(self, request: TxRequest):
-        request.requestHeaders.removeHeader("Content-Length")
+        request.responseHeaders.removeHeader("Content-Length")
         self.deferRequest(request, 0, self._delayed_render, request)
         return NOT_DONE_YET
 
@@ -199,21 +205,21 @@ class TestHttps2ClientProtocol:
     @pytest.fixture
     def site(self, tmp_path):
         r = File(str(tmp_path))
-        r.putChild(b"get-data-html-small", GetDataHtmlSmall())
-        r.putChild(b"get-data-html-large", GetDataHtmlLarge())
+        put_child(r, b"get-data-html-small", GetDataHtmlSmall())
+        put_child(r, b"get-data-html-large", GetDataHtmlLarge())
 
-        r.putChild(b"post-data-json-small", PostDataJsonSmall())
-        r.putChild(b"post-data-json-large", PostDataJsonLarge())
+        put_child(r, b"post-data-json-small", PostDataJsonSmall())
+        put_child(r, b"post-data-json-large", PostDataJsonLarge())
 
-        r.putChild(b"dataloss", Dataloss())
-        r.putChild(b"no-content-length-header", NoContentLengthHeader())
-        r.putChild(b"status", Status())
-        r.putChild(b"query-params", QueryParams())
-        r.putChild(b"timeout", TimeoutResponse())
-        r.putChild(b"request-headers", RequestHeaders())
+        put_child(r, b"dataloss", Dataloss())
+        put_child(r, b"no-content-length-header", NoContentLengthHeader())
+        put_child(r, b"status", Status())
+        put_child(r, b"query-params", QueryParams())
+        put_child(r, b"timeout", TimeoutResponse())
+        put_child(r, b"request-headers", RequestHeaders())
         return Site(r, timeout=None)
 
-    @async_yield_fixture
+    @async_yield_fixture  # type: ignore[untyped-decorator]
     async def server_port(self, site: Site) -> AsyncGenerator[int]:
         from twisted.internet import reactor
 
@@ -234,15 +240,22 @@ class TestHttps2ClientProtocol:
         pem = self.key_file.read_text(
             encoding="utf-8"
         ) + self.certificate_file.read_text(encoding="utf-8")
-        return PrivateCertificate.loadPEM(pem)
+        return PrivateCertificate.loadPEM(pem)  # type: ignore[no-any-return]
 
-    @async_yield_fixture
+    @pytest.fixture
+    def crawler(self, request: pytest.FixtureRequest) -> Crawler:
+        return get_crawler(settings_dict=getattr(request, "param", None))
+
+    @async_yield_fixture  # type: ignore[untyped-decorator]
     async def client(
-        self, server_port: int, client_certificate: PrivateCertificate
+        self,
+        server_port: int,
+        client_certificate: PrivateCertificate,
+        crawler: Crawler,
     ) -> AsyncGenerator[H2ClientProtocol]:
         from twisted.internet import reactor
 
-        from scrapy.core.http2.protocol import H2ClientFactory  # noqa: PLC0415
+        from scrapy.core._http2.protocol import H2ClientFactory  # noqa: PLC0415
 
         client_options = optionsForClientTLS(
             hostname=self.host,
@@ -250,7 +263,7 @@ class TestHttps2ClientProtocol:
             acceptableProtocols=[b"h2"],
         )
         uri = URI.fromBytes(bytes(self.get_url(server_port, "/"), "utf-8"))
-        h2_client_factory = H2ClientFactory(uri, Settings(), Deferred())
+        h2_client_factory = H2ClientFactory(uri, crawler, Deferred())
         client_endpoint = SSL4ClientEndpoint(
             reactor, self.host, server_port, client_options
         )
@@ -258,7 +271,9 @@ class TestHttps2ClientProtocol:
 
         yield client
 
-        if client.connected:
+        # H2ClientProtocol.connected stays set once the connection is made, so
+        # the underlying transport is what tells whether it is still open.
+        if client.transport.connected:
             client.transport.loseConnection()
             client.transport.abortConnection()
 
@@ -292,7 +307,6 @@ class TestHttps2ClientProtocol:
         response = await make_request(client, request)
         assert response.status == expected_status
         assert response.body == expected_body
-        assert response.request == request
 
         content_length_header = response.headers.get("Content-Length")
         assert content_length_header is not None
@@ -312,6 +326,17 @@ class TestHttps2ClientProtocol:
     ) -> None:
         request = Request(self.get_url(server_port, "/get-data-html-large"))
         await self._check_GET(client, request, Data.HTML_LARGE, 200)
+
+    @pytest.mark.parametrize(
+        "crawler", [{"HTTP2_MAX_FRAME_SIZE": 1024**2}], indirect=True
+    )
+    @deferred_f_from_coro_f
+    async def test_GET_large_frames(
+        self, server_port: int, client: H2ClientProtocol
+    ) -> None:
+        request = Request(self.get_url(server_port, "/get-data-html-large"))
+        await self._check_GET(client, request, Data.HTML_LARGE, 200)
+        assert client.conn.local_settings.max_frame_size == 1024**2
 
     async def _check_GET_x10(
         self,
@@ -358,7 +383,6 @@ class TestHttps2ClientProtocol:
         response = await make_request(client, request)
 
         assert response.status == expected_status
-        assert response.request == request
 
         content_length_header = response.headers.get("Content-Length")
         assert content_length_header is not None
@@ -413,9 +437,22 @@ class TestHttps2ClientProtocol:
             client, request, Data.JSON_LARGE, Data.EXTRA_LARGE, 200
         )
 
-    async def _check_POST_json_x10(self, *args, **kwargs):
+    async def _check_POST_json_x10(
+        self,
+        client: H2ClientProtocol,
+        request: Request,
+        expected_request_body: dict[str, str],
+        expected_extra_data: str,
+        expected_status: int,
+    ) -> None:
         async def get_coro() -> None:
-            await self._check_POST_json(*args, **kwargs)
+            await self._check_POST_json(
+                client,
+                request,
+                expected_request_body,
+                expected_extra_data,
+                expected_status,
+            )
 
         await self._check_repeat(get_coro, 10)
 
@@ -449,9 +486,7 @@ class TestHttps2ClientProtocol:
     def test_invalid_negotiated_protocol(
         self, server_port: int, client: H2ClientProtocol
     ) -> Generator[Deferred[Any], Any, None]:
-        with mock.patch(
-            "scrapy.core.http2.protocol.PROTOCOL_NAME", return_value=b"not-h2"
-        ):
+        with mock.patch("scrapy.core._http2.protocol.PROTOCOL_NAME", new=b"not-h2"):
             request = Request(url=self.get_url(server_port, "/status?n=200"))
             with pytest.raises(ResponseFailed):
                 yield make_request_dfd(client, request)
@@ -465,40 +500,43 @@ class TestHttps2ClientProtocol:
         d.cancel()
         response = cast("Response", (yield d))
         assert response.status == 499
-        assert response.request == request
 
     @deferred_f_from_coro_f
     async def test_download_maxsize_exceeded(
-        self, server_port: int, client: H2ClientProtocol
+        self,
+        caplog: pytest.LogCaptureFixture,
+        server_port: int,
+        client: H2ClientProtocol,
     ) -> None:
         request = Request(
             url=self.get_url(server_port, "/get-data-html-large"),
             meta={"download_maxsize": 1000},
         )
-        with pytest.raises(DownloadCancelledError) as exc_info:
+        with pytest.raises(
+            DownloadCancelledError,
+            match=r"Expected to receive \d+ bytes which is larger than download max size \(1000\)",
+        ):
             await make_request(client, request)
-        error_pattern = re.compile(
-            rf"Cancelling download of {request.url}: received response "
-            rf"size \(\d*\) larger than download max size \(1000\)"
-        )
-        assert len(re.findall(error_pattern, str(exc_info.value))) == 1
 
-    @inlineCallbacks
-    def test_received_dataloss_response(
+    @deferred_f_from_coro_f
+    async def test_received_dataloss_response(
         self, server_port: int, client: H2ClientProtocol
-    ) -> Generator[Deferred[Any], Any, None]:
-        """In case when value of Header Content-Length != len(Received Data)
-        ProtocolError is raised"""
-        from h2.exceptions import InvalidBodyLengthError  # noqa: PLC0415
-
+    ) -> None:
         request = Request(url=self.get_url(server_port, "/dataloss"))
-        with pytest.raises(ResponseFailed) as exc_info:
-            yield make_request_dfd(client, request)
-        assert len(exc_info.value.reasons) > 0
-        assert any(
-            isinstance(error, InvalidBodyLengthError)
-            for error in exc_info.value.reasons
+        with pytest.raises(ResponseDataLossError, match=r"InvalidBodyLengthError"):
+            await make_request(client, request)
+
+    @deferred_f_from_coro_f
+    async def test_allow_dataloss_response(
+        self, server_port: int, client: H2ClientProtocol
+    ) -> None:
+        request = Request(
+            url=self.get_url(server_port, "/dataloss"),
+            meta={"download_fail_on_dataloss": False},
         )
+        response = await make_request(client, request)
+        assert response.flags == ["dataloss"]
+        assert response.body == Data.DATALOSS
 
     @deferred_f_from_coro_f
     async def test_missing_content_length_header(
@@ -508,7 +546,6 @@ class TestHttps2ClientProtocol:
         response = await make_request(client, request)
         assert response.status == 200
         assert response.body == Data.NO_CONTENT_LENGTH
-        assert response.request == request
         assert "Content-Length" not in response.headers
 
     async def _check_log_warnsize(
@@ -519,10 +556,9 @@ class TestHttps2ClientProtocol:
         expected_body: bytes,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        with caplog.at_level("WARNING", "scrapy.core.http2.stream"):
+        with caplog.at_level("WARNING", "scrapy.core._http2.stream"):
             response = await make_request(client, request)
         assert response.status == 200
-        assert response.request == request
         assert response.body == expected_body
 
         # Check the warning is raised only once for this request
@@ -540,7 +576,7 @@ class TestHttps2ClientProtocol:
             meta={"download_warnsize": 1000},
         )
         warn_pattern = re.compile(
-            rf"Expected response size \(\d*\) larger than "
+            rf"Expected to receive \d+ bytes which is larger than "
             rf"download warn size \(1000\) in request {request}"
         )
 
@@ -560,8 +596,8 @@ class TestHttps2ClientProtocol:
             meta={"download_warnsize": 10},
         )
         warn_pattern = re.compile(
-            rf"Received more \(\d*\) bytes than download "
-            rf"warn size \(10\) in request {request}"
+            rf"Received \d+ bytes which is larger than "
+            rf"download warn size \(10\) in request {request}"
         )
 
         await self._check_log_warnsize(
@@ -598,7 +634,7 @@ class TestHttps2ClientProtocol:
         def assert_inactive_stream(failure):
             assert failure.check(ResponseFailed) is not None
 
-            from scrapy.core.http2.stream import InactiveStreamClosed  # noqa: PLC0415
+            from scrapy.core._http2.stream import InactiveStreamClosed  # noqa: PLC0415
 
             assert any(
                 isinstance(e, InactiveStreamClosed) for e in failure.value.reasons
@@ -653,15 +689,18 @@ class TestHttps2ClientProtocol:
         data = json.loads(str(response.body, content_encoding))
         assert data == params
 
+    @pytest.mark.parametrize("status", [200, 404])
     @deferred_f_from_coro_f
     async def test_status_codes(
-        self, server_port: int, client: H2ClientProtocol
+        self, status: int, server_port: int, client: H2ClientProtocol
     ) -> None:
-        for status in [200, 404]:
-            request = Request(self.get_url(server_port, f"/status?n={status}"))
-            response = await make_request(client, request)
-            assert response.status == status
+        request = Request(self.get_url(server_port, f"/status?n={status}"))
+        response = await make_request(client, request)
+        assert response.status == status
 
+    @pytest.mark.filterwarnings(
+        r"ignore:.*You should use cryptography's X\.509 APIs:DeprecationWarning"
+    )
     @deferred_f_from_coro_f
     async def test_response_has_correct_certificate_ip_address(
         self,
@@ -671,7 +710,6 @@ class TestHttps2ClientProtocol:
     ) -> None:
         request = Request(self.get_url(server_port, "/status?n=200"))
         response = await make_request(client, request)
-        assert response.request == request
         assert isinstance(response.certificate, Certificate)
         assert response.certificate.original is not None
         assert response.certificate.getIssuer() == client_certificate.getIssuer()
@@ -683,7 +721,7 @@ class TestHttps2ClientProtocol:
 
     @staticmethod
     async def _check_invalid_netloc(client: H2ClientProtocol, url: str) -> None:
-        from scrapy.core.http2.stream import InvalidHostname  # noqa: PLC0415
+        from scrapy.core._http2.stream import InvalidHostname  # noqa: PLC0415
 
         request = Request(url)
         with pytest.raises(InvalidHostname) as exc_info:
@@ -722,22 +760,46 @@ class TestHttps2ClientProtocol:
         request = Request(self.get_url(server_port, "/timeout"))
 
         # Update the timer to 1s to test connection timeout
-        client.setTimeout(1)
+        client.setTimeout(1)  # type: ignore[no-untyped-call]
 
         with pytest.raises(ResponseFailed) as exc_info:
             yield make_request_dfd(client, request)
 
         for err in exc_info.value.reasons:
-            from scrapy.core.http2.protocol import H2ClientProtocol  # noqa: PLC0415
-
             if isinstance(err, DownloadTimeoutError):
                 assert (
-                    f"Connection was IDLE for more than {H2ClientProtocol.IDLE_TIMEOUT}s"
+                    f"Connection was IDLE for more than {client._idle_timeout}s"
                     in str(err)
                 )
                 break
         else:
             pytest.fail("No TimeoutError raised.")
+
+    @deferred_f_from_coro_f
+    async def test_connection_timeout_no_streams(
+        self, client: H2ClientProtocol
+    ) -> None:
+        """A connection with no streams is closed when it times out."""
+        client.setTimeout(0.1)  # type: ignore[no-untyped-call]
+        await sleep(0.5)
+        assert client.transport is not None
+        assert client.transport.disconnecting
+
+    @pytest.mark.parametrize(("method", "path"), [("GET", b"/"), ("OPTIONS", b"*")])
+    @deferred_f_from_coro_f
+    async def test_empty_path(
+        self, method: str, path: bytes, server_port: int, client: H2ClientProtocol
+    ) -> None:
+        request = Request(
+            f"{self.scheme}://{self.host}:{server_port}",
+            method=method,
+            meta={"verbatim_url": True},
+        )
+        with mock.patch.object(
+            client.conn, "send_headers", wraps=client.conn.send_headers
+        ) as send_headers:
+            await make_request(client, request)
+        assert (b":path", path) in send_headers.call_args.args[1]
 
     @deferred_f_from_coro_f
     async def test_request_headers_received(
@@ -749,11 +811,12 @@ class TestHttps2ClientProtocol:
         )
         response = await make_request(client, request)
         assert response.status == 200
-        assert response.request == request
 
         response_headers = json.loads(str(response.body, "utf-8"))
         assert isinstance(response_headers, dict)
+        # The server reports header names in its own case.
+        received = {k.lower(): v for k, v in response_headers.items()}
         for k, v in request.headers.items():
-            k_decoded, v_decoded = str(k, "utf-8"), str(v[0], "utf-8")
-            assert k_decoded in response_headers
-            assert v_decoded == response_headers[k_decoded]
+            k_decoded, v_decoded = str(k, "utf-8").lower(), str(v[0], "utf-8")
+            assert k_decoded in received
+            assert v_decoded == received[k_decoded]

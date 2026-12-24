@@ -1,13 +1,18 @@
-import warnings
-from importlib import import_module
+from __future__ import annotations
+
+from typing import Any
+from urllib.parse import urlparse
 
 import pytest
+import w3lib.url
 
+from scrapy.exceptions import ScrapyDeprecationWarning
+from scrapy.http import Request, Response
 from scrapy.linkextractors import IGNORED_EXTENSIONS
 from scrapy.spiders import Spider
-from scrapy.utils.url import (  # type: ignore[attr-defined]
+from scrapy.utils.url import (
+    _add_http_if_no_scheme,
     _is_filesystem_path,
-    _public_w3lib_objects,
     add_http_if_no_scheme,
     guess_scheme,
     strip_url,
@@ -42,17 +47,23 @@ def test_url_is_from_any_domain():
     assert not url_is_from_any_domain(url + ".testdomain.com", ["testdomain.com"])
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://www.example.com/page",
+        b"https://www.example.com/page",
+        urlparse("https://www.example.com/page"),
+        Request("https://www.example.com/page"),
+        Response("https://www.example.com/page"),
+    ],
+    ids=["str", "bytes", "ParseResult", "Request", "Response"],
+)
+def test_url_is_from_any_domain_input_types(url: Any) -> None:
+    assert url_is_from_any_domain(url, ["example.com"])
+    assert not url_is_from_any_domain(url, ["example.org"])
+
+
 def test_url_is_from_spider():
-    class MySpider(Spider):
-        name = "example.com"
-
-    assert url_is_from_spider("http://www.example.com/some/page.html", MySpider)
-    assert url_is_from_spider("http://sub.example.com/some/page.html", MySpider)
-    assert not url_is_from_spider("http://www.example.org/some/page.html", MySpider)
-    assert not url_is_from_spider("http://www.example.net/some/page.html", MySpider)
-
-
-def test_url_is_from_spider_class_attributes():
     class MySpider(Spider):
         name = "example.com"
 
@@ -85,6 +96,18 @@ def test_url_is_from_spider_with_allowed_domains():
         allowed_domains = ("example.com", "example.net")
 
     assert url_is_from_spider("http://www.example.com/some/page.html", MySpider3)
+
+
+def test_url_is_from_spider_with_allowed_domains_property():
+    class MySpider(Spider):
+        name = "myspider"
+
+        @property
+        def allowed_domains(self):  # type: ignore[override]
+            return ["example.org"]
+
+    with pytest.warns(UserWarning, match="allowed_domains is a property"):
+        assert not url_is_from_spider("http://www.example.org/some/page.html", MySpider)
 
 
 @pytest.mark.parametrize(
@@ -162,7 +185,22 @@ def test_url_has_any_extension(url: str, expected: bool) -> None:
     ],
 )
 def test_add_http_if_no_scheme(url: str, expected: str) -> None:
-    assert add_http_if_no_scheme(url) == expected
+    assert _add_http_if_no_scheme(url) == expected
+
+
+def test_add_http_if_no_scheme_deprecated(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        w3lib.url, "add_http_if_no_scheme", lambda url: url, raising=False
+    )
+    with pytest.warns(
+        ScrapyDeprecationWarning, match="use w3lib.url.add_http_if_no_scheme"
+    ):
+        assert add_http_if_no_scheme("www.example.com") == "http://www.example.com"
+
+
+def test_add_http_if_no_scheme_not_deprecated(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delattr(w3lib.url, "add_http_if_no_scheme", raising=False)
+    assert add_http_if_no_scheme("www.example.com") == "http://www.example.com"
 
 
 @pytest.mark.parametrize(
@@ -205,7 +243,7 @@ def test_guess_scheme(url: str, expected: str):
         ),
     ],
 )
-def test_guess_scheme_skipped(url: str, expected: str, reason: str):
+def test_guess_scheme_skipped(url: str, expected: str, reason: str) -> None:
     pytest.skip(reason)
 
 
@@ -350,6 +388,18 @@ class TestStripUrl:
                 "ftp://username:password@www.example.com:221/file.txt",
                 "ftp://username:password@www.example.com:221/file.txt",
             ),
+            (
+                "http://user:80@www.example.com:80/index.html",
+                "http://user:80@www.example.com/index.html",
+            ),
+            (
+                "https://user:443@www.example.com:443/index.html",
+                "https://user:443@www.example.com/index.html",
+            ),
+            (
+                "ftp://user:21@www.example.com:21/file.txt",
+                "ftp://user:21@www.example.com/file.txt",
+            ),
         ],
     )
     def test_default_ports(self, url: str, expected: str) -> None:
@@ -446,23 +496,3 @@ class TestStripUrl:
 )
 def test__is_filesystem_path(path: str, expected: bool) -> None:
     assert _is_filesystem_path(path) == expected
-
-
-@pytest.mark.parametrize(
-    "obj_name",
-    [
-        "_unquotepath",
-        "_safe_chars",
-        "parse_url",
-        *_public_w3lib_objects,
-    ],
-)
-def test_deprecated_imports_from_w3lib(obj_name: str) -> None:
-    with warnings.catch_warnings(record=True) as warns:
-        obj_type = "attribute" if obj_name == "_safe_chars" else "function"
-        message = f"The scrapy.utils.url.{obj_name} {obj_type} is deprecated, use w3lib.url.{obj_name} instead."
-
-        getattr(import_module("scrapy.utils.url"), obj_name)
-
-        assert isinstance(warns[0].message, Warning)
-        assert message in warns[0].message.args

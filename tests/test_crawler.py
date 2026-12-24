@@ -1,37 +1,24 @@
+from __future__ import annotations
+
 import asyncio
 import logging
-import platform
 import re
 import signal
-import subprocess
-import sys
-import warnings
-from abc import ABC, abstractmethod
-from collections.abc import Generator
+import threading
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, ClassVar, cast
+from unittest.mock import MagicMock, patch
 
 import pytest
-from packaging.version import parse as parse_version
-from pexpect.popen_spawn import PopenSpawn
-from twisted.internet.defer import Deferred
-from w3lib import __version__ as w3lib_version
-from zope.interface.exceptions import MultipleInvalid
 
 import scrapy
 from scrapy import Spider
-from scrapy.crawler import (
-    AsyncCrawlerProcess,
-    AsyncCrawlerRunner,
-    Crawler,
-    CrawlerProcess,
-    CrawlerRunner,
-)
+from scrapy.core.engine import EngineState
+from scrapy.crawler import AsyncCrawlerProcess, Crawler, CrawlerProcess
 from scrapy.exceptions import ScrapyDeprecationWarning
 from scrapy.extensions.throttle import AutoThrottle
-from scrapy.settings import Settings, default_settings
-from scrapy.utils.asyncio import call_later
-from scrapy.utils.defer import deferred_from_coro, maybe_deferred_to_future
+from scrapy.settings import SETTINGS_PRIORITIES, Settings, default_settings
+from scrapy.utils.defer import _DEFER_DELAY, maybe_deferred_to_future
 from scrapy.utils.log import (
     _uninstall_scrapy_root_handler,
     configure_logging,
@@ -39,14 +26,19 @@ from scrapy.utils.log import (
 )
 from scrapy.utils.spider import DefaultSpider
 from scrapy.utils.test import get_crawler, get_reactor_settings
-from tests.mockserver.http import MockServer
-from tests.utils import get_script_run_env
-from tests.utils.decorators import coroutine_test, inline_callbacks_test
+from tests.spiders import NoRequestsSpider
+from tests.utils import assert_option_is_default
+from tests.utils.decorators import coroutine_test
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 BASE_SETTINGS: dict[str, Any] = {}
 
 
-def get_raw_crawler(spidercls=None, settings_dict=None):
+def get_raw_crawler(
+    spidercls: type[Spider] | None = None, settings_dict: dict[str, Any] | None = None
+) -> Crawler:
     """get_crawler alternative that only calls the __init__ method of the
     crawler."""
     settings = Settings()
@@ -55,15 +47,12 @@ def get_raw_crawler(spidercls=None, settings_dict=None):
     return Crawler(spidercls or DefaultSpider, settings)
 
 
-class TestBaseCrawler:
-    def assertOptionIsDefault(self, settings, key):
-        assert isinstance(settings, Settings)
-        assert settings[key] == getattr(default_settings, key)
-
-
-class TestCrawler(TestBaseCrawler):
-    def test_populate_spidercls_settings(self):
-        spider_settings = {"TEST1": "spider", "TEST2": "spider"}
+class TestCrawler:
+    def test_populate_spidercls_settings(self) -> None:
+        spider_settings: dict[str, Any] = {
+            "TEST1": "spider",
+            "TEST2": "spider",
+        }
         project_settings = {
             **BASE_SETTINGS,
             "TEST1": "project",
@@ -86,47 +75,125 @@ class TestCrawler(TestBaseCrawler):
         assert not settings.frozen
         assert crawler.settings.frozen
 
-    def test_crawler_accepts_dict(self):
+    @pytest.mark.parametrize(
+        "attr",
+        ["extensions", "logformatter", "request_fingerprinter", "stats"],
+    )
+    def test_late_attr_before_apply_settings(self, attr: str) -> None:
+        crawler = get_raw_crawler(DefaultSpider)
+        with pytest.raises(RuntimeError, match=rf"Crawler\.{attr} is not set yet"):
+            getattr(crawler, attr)
+        crawler._apply_settings()
+        assert getattr(crawler, attr) is not None
+
+    @pytest.mark.parametrize(
+        "attr",
+        ["engine", "extensions", "logformatter", "request_fingerprinter", "stats"],
+    )
+    def test_late_attr_on_class(self, attr: str) -> None:
+        # Introspection tools such as help() read these off the class.
+        assert getattr(Crawler, attr) is getattr(Crawler, attr)
+
+    def test_late_attr_engine_before_crawl(self) -> None:
+        crawler = get_raw_crawler(DefaultSpider)
+        crawler._apply_settings()
+        with pytest.raises(RuntimeError, match=r"Crawler\.engine is not set yet"):
+            _ = crawler.engine
+
+    @pytest.mark.parametrize(
+        ("attr", "setting"),
+        [
+            ("download_delay", "DOWNLOAD_DELAY"),
+            ("max_concurrent_requests", "CONCURRENT_REQUESTS_PER_DOMAIN"),
+        ],
+    )
+    def test_deprecated_spider_attr(self, attr: str, setting: str) -> None:
+        crawler = get_raw_crawler(type("_Spider", (DefaultSpider,), {attr: 2}))
+        with pytest.warns(
+            ScrapyDeprecationWarning,
+            match=f"The {attr!r} spider attribute is deprecated. Use the {setting} ",
+        ):
+            crawler._apply_settings()
+        assert crawler.settings.getint(setting) == 2
+
+    @pytest.mark.parametrize(
+        ("attr", "setting"),
+        [
+            ("download_delay", "DOWNLOAD_DELAY"),
+            ("max_concurrent_requests", "CONCURRENT_REQUESTS_PER_DOMAIN"),
+        ],
+    )
+    def test_deprecated_spider_attr_ignored(self, attr: str, setting: str) -> None:
+        crawler = get_raw_crawler(type("_Spider", (DefaultSpider,), {attr: 2}))
+        crawler.settings.set(setting, 3, priority="spider")
+        with pytest.warns(
+            ScrapyDeprecationWarning,
+            match=f"The {attr!r} spider attribute is deprecated. It is also being ",
+        ):
+            crawler._apply_settings()
+        assert crawler.settings.getint(setting) == 3
+
+    @pytest.mark.only_not_asyncio
+    def test_non_asyncio_reactor_deprecated(self) -> None:
+        with pytest.warns(
+            ScrapyDeprecationWarning,
+            match="Using a Twisted reactor other than "
+            "twisted.internet.asyncioreactor.AsyncioSelectorReactor is deprecated",
+        ):
+            get_crawler()
+
+    @pytest.mark.parametrize("setting", [None, ""])
+    @pytest.mark.only_asyncio
+    @pytest.mark.requires_reactor
+    def test_twisted_reactor_empty_deprecated(self, setting: str | None) -> None:
+        with pytest.warns(
+            ScrapyDeprecationWarning,
+            match='Setting TWISTED_REACTOR to None or "" is deprecated',
+        ) as record:
+            get_crawler(settings_dict={"TWISTED_REACTOR": setting})
+        assert not any(
+            "Using a Twisted reactor other than" in str(w.message) for w in record
+        )
+
+    def test_crawler_accepts_dict(self) -> None:
         crawler = get_crawler(DefaultSpider, {"foo": "bar"})
         assert crawler.settings["foo"] == "bar"
-        self.assertOptionIsDefault(crawler.settings, "RETRY_ENABLED")
+        assert_option_is_default(crawler.settings, "RETRY_ENABLED")
 
-    def test_crawler_accepts_None(self):
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", ScrapyDeprecationWarning)
-            crawler = Crawler(DefaultSpider)
-        self.assertOptionIsDefault(crawler.settings, "RETRY_ENABLED")
+    def test_crawler_accepts_None(self) -> None:
+        crawler = Crawler(DefaultSpider)
+        assert_option_is_default(crawler.settings, "RETRY_ENABLED")
 
-    def test_crawler_rejects_spider_objects(self):
+    def test_crawler_rejects_spider_objects(self) -> None:
         with pytest.raises(ValueError, match="spidercls argument must be a class"):
-            Crawler(DefaultSpider())
-
-    @inline_callbacks_test
-    def test_crawler_crawl_twice_seq_unsupported(self):
-        crawler = get_raw_crawler(NoRequestsSpider, BASE_SETTINGS)
-        yield crawler.crawl()
-        with pytest.raises(RuntimeError, match="more than once on the same instance"):
-            yield crawler.crawl()
+            Crawler(DefaultSpider())  # type: ignore[arg-type]
 
     @coroutine_test
-    async def test_crawler_crawl_async_twice_seq_unsupported(self):
+    async def test_crawler_crawl_twice_seq_unsupported(self) -> None:
+        crawler = get_raw_crawler(NoRequestsSpider, BASE_SETTINGS)
+        await maybe_deferred_to_future(crawler.crawl())
+        with pytest.raises(RuntimeError, match="more than once on the same instance"):
+            await maybe_deferred_to_future(crawler.crawl())
+
+    @coroutine_test
+    async def test_crawler_crawl_async_twice_seq_unsupported(self) -> None:
         crawler = get_raw_crawler(NoRequestsSpider, BASE_SETTINGS)
         await crawler.crawl_async()
         with pytest.raises(RuntimeError, match="more than once on the same instance"):
             await crawler.crawl_async()
 
-    @inline_callbacks_test
-    def test_crawler_crawl_twice_parallel_unsupported(self):
+    @coroutine_test
+    async def test_crawler_crawl_twice_parallel_unsupported(self) -> None:
         crawler = get_raw_crawler(NoRequestsSpider, BASE_SETTINGS)
         d1 = crawler.crawl()
         d2 = crawler.crawl()
-        yield d1
+        await maybe_deferred_to_future(d1)
         with pytest.raises(RuntimeError, match="Crawling already taking place"):
-            yield d2
+            await maybe_deferred_to_future(d2)
 
     @pytest.mark.only_asyncio
     @coroutine_test
-    async def test_crawler_crawl_async_twice_parallel_unsupported(self):
+    async def test_crawler_crawl_async_twice_parallel_unsupported(self) -> None:
         crawler = get_raw_crawler(NoRequestsSpider, BASE_SETTINGS)
         t1 = asyncio.create_task(crawler.crawl_async())
         t2 = asyncio.create_task(crawler.crawl_async())
@@ -134,12 +201,12 @@ class TestCrawler(TestBaseCrawler):
         with pytest.raises(RuntimeError, match="Crawling already taking place"):
             await t2
 
-    def test_get_addon(self):
+    def test_get_addon(self) -> None:
         class ParentAddon:
             pass
 
         class TrackingAddon(ParentAddon):
-            instances = []
+            instances: ClassVar[list[TrackingAddon]] = []
 
             def __init__(self):
                 TrackingAddon.instances.append(self)
@@ -160,7 +227,7 @@ class TestCrawler(TestBaseCrawler):
         addon = crawler.get_addon(TrackingAddon)
         assert addon == expected
 
-        addon = crawler.get_addon(DefaultSpider)
+        addon = crawler.get_addon(DefaultSpider)  # type: ignore[assignment]
         assert addon is None
 
         addon = crawler.get_addon(ParentAddon)
@@ -172,19 +239,21 @@ class TestCrawler(TestBaseCrawler):
         addon = crawler.get_addon(ChildAddon)
         assert addon is None
 
-    @inline_callbacks_test
-    def test_get_downloader_middleware(self):
+    @coroutine_test
+    async def test_get_downloader_middleware(self) -> None:
         class ParentDownloaderMiddleware:
             pass
 
         class TrackingDownloaderMiddleware(ParentDownloaderMiddleware):
-            instances = []
+            instances: ClassVar[list[TrackingDownloaderMiddleware]] = []
 
             def __init__(self):
                 TrackingDownloaderMiddleware.instances.append(self)
 
         class MySpider(Spider):
             name = "myspider"
+            cls: ClassVar[type[Any]]
+            result: ClassVar[Any]
 
             @classmethod
             def from_crawler(cls, crawler):
@@ -208,18 +277,18 @@ class TestCrawler(TestBaseCrawler):
 
         crawler = get_raw_crawler(MySpider, settings)
         MySpider.cls = TrackingDownloaderMiddleware
-        yield crawler.crawl()
+        await crawler.crawl_async()
         assert len(TrackingDownloaderMiddleware.instances) == 1
         assert MySpider.result == TrackingDownloaderMiddleware.instances[-1]
 
         crawler = get_raw_crawler(MySpider, settings)
         MySpider.cls = DefaultSpider
-        yield crawler.crawl()
+        await crawler.crawl_async()
         assert MySpider.result is None
 
         crawler = get_raw_crawler(MySpider, settings)
         MySpider.cls = ParentDownloaderMiddleware
-        yield crawler.crawl()
+        await crawler.crawl_async()
         assert MySpider.result == TrackingDownloaderMiddleware.instances[-1]
 
         class ChildDownloaderMiddleware(TrackingDownloaderMiddleware):
@@ -227,44 +296,42 @@ class TestCrawler(TestBaseCrawler):
 
         crawler = get_raw_crawler(MySpider, settings)
         MySpider.cls = ChildDownloaderMiddleware
-        yield crawler.crawl()
+        await crawler.crawl_async()
         assert MySpider.result is None
 
-    def test_get_downloader_middleware_not_crawling(self):
+    def test_get_downloader_middleware_not_crawling(self) -> None:
         crawler = get_raw_crawler(settings_dict=BASE_SETTINGS)
         with pytest.raises(RuntimeError):
             crawler.get_downloader_middleware(DefaultSpider)
 
-    @inline_callbacks_test
-    def test_get_downloader_middleware_no_engine(self):
+    @coroutine_test
+    async def test_get_downloader_middleware_no_engine(self) -> None:
         class MySpider(Spider):
             name = "myspider"
 
             @classmethod
             def from_crawler(cls, crawler):
-                try:
-                    crawler.get_downloader_middleware(DefaultSpider)
-                except Exception as e:
-                    MySpider.result = e
-                    raise
+                crawler.get_downloader_middleware(DefaultSpider)
 
         crawler = get_raw_crawler(MySpider, BASE_SETTINGS)
         with pytest.raises(RuntimeError):
-            yield crawler.crawl()
+            await crawler.crawl_async()
 
-    @inline_callbacks_test
-    def test_get_extension(self):
+    @coroutine_test
+    async def test_get_extension(self) -> None:
         class ParentExtension:
             pass
 
         class TrackingExtension(ParentExtension):
-            instances = []
+            instances: ClassVar[list[TrackingExtension]] = []
 
             def __init__(self):
                 TrackingExtension.instances.append(self)
 
         class MySpider(Spider):
             name = "myspider"
+            cls: ClassVar[type[Any]]
+            result: ClassVar[Any]
 
             @classmethod
             def from_crawler(cls, crawler):
@@ -288,18 +355,18 @@ class TestCrawler(TestBaseCrawler):
 
         crawler = get_raw_crawler(MySpider, settings)
         MySpider.cls = TrackingExtension
-        yield crawler.crawl()
+        await crawler.crawl_async()
         assert len(TrackingExtension.instances) == 1
         assert MySpider.result == TrackingExtension.instances[-1]
 
         crawler = get_raw_crawler(MySpider, settings)
         MySpider.cls = DefaultSpider
-        yield crawler.crawl()
+        await crawler.crawl_async()
         assert MySpider.result is None
 
         crawler = get_raw_crawler(MySpider, settings)
         MySpider.cls = ParentExtension
-        yield crawler.crawl()
+        await crawler.crawl_async()
         assert MySpider.result == TrackingExtension.instances[-1]
 
         class ChildExtension(TrackingExtension):
@@ -307,44 +374,42 @@ class TestCrawler(TestBaseCrawler):
 
         crawler = get_raw_crawler(MySpider, settings)
         MySpider.cls = ChildExtension
-        yield crawler.crawl()
+        await crawler.crawl_async()
         assert MySpider.result is None
 
-    def test_get_extension_not_crawling(self):
+    def test_get_extension_not_crawling(self) -> None:
         crawler = get_raw_crawler(settings_dict=BASE_SETTINGS)
         with pytest.raises(RuntimeError):
             crawler.get_extension(DefaultSpider)
 
-    @inline_callbacks_test
-    def test_get_extension_no_engine(self):
+    @coroutine_test
+    async def test_get_extension_no_engine(self) -> None:
         class MySpider(Spider):
             name = "myspider"
 
             @classmethod
             def from_crawler(cls, crawler):
-                try:
-                    crawler.get_extension(DefaultSpider)
-                except Exception as e:
-                    MySpider.result = e
-                    raise
+                crawler.get_extension(DefaultSpider)
 
         crawler = get_raw_crawler(MySpider, BASE_SETTINGS)
         with pytest.raises(RuntimeError):
-            yield crawler.crawl()
+            await crawler.crawl_async()
 
-    @inline_callbacks_test
-    def test_get_item_pipeline(self):
+    @coroutine_test
+    async def test_get_item_pipeline(self) -> None:
         class ParentItemPipeline:
             pass
 
         class TrackingItemPipeline(ParentItemPipeline):
-            instances = []
+            instances: ClassVar[list[TrackingItemPipeline]] = []
 
             def __init__(self):
                 TrackingItemPipeline.instances.append(self)
 
         class MySpider(Spider):
             name = "myspider"
+            cls: ClassVar[type[Any]]
+            result: ClassVar[Any]
 
             @classmethod
             def from_crawler(cls, crawler):
@@ -368,18 +433,18 @@ class TestCrawler(TestBaseCrawler):
 
         crawler = get_raw_crawler(MySpider, settings)
         MySpider.cls = TrackingItemPipeline
-        yield crawler.crawl()
+        await crawler.crawl_async()
         assert len(TrackingItemPipeline.instances) == 1
         assert MySpider.result == TrackingItemPipeline.instances[-1]
 
         crawler = get_raw_crawler(MySpider, settings)
         MySpider.cls = DefaultSpider
-        yield crawler.crawl()
+        await crawler.crawl_async()
         assert MySpider.result is None
 
         crawler = get_raw_crawler(MySpider, settings)
         MySpider.cls = ParentItemPipeline
-        yield crawler.crawl()
+        await crawler.crawl_async()
         assert MySpider.result == TrackingItemPipeline.instances[-1]
 
         class ChildItemPipeline(TrackingItemPipeline):
@@ -387,44 +452,42 @@ class TestCrawler(TestBaseCrawler):
 
         crawler = get_raw_crawler(MySpider, settings)
         MySpider.cls = ChildItemPipeline
-        yield crawler.crawl()
+        await crawler.crawl_async()
         assert MySpider.result is None
 
-    def test_get_item_pipeline_not_crawling(self):
+    def test_get_item_pipeline_not_crawling(self) -> None:
         crawler = get_raw_crawler(settings_dict=BASE_SETTINGS)
         with pytest.raises(RuntimeError):
             crawler.get_item_pipeline(DefaultSpider)
 
-    @inline_callbacks_test
-    def test_get_item_pipeline_no_engine(self):
+    @coroutine_test
+    async def test_get_item_pipeline_no_engine(self) -> None:
         class MySpider(Spider):
             name = "myspider"
 
             @classmethod
             def from_crawler(cls, crawler):
-                try:
-                    crawler.get_item_pipeline(DefaultSpider)
-                except Exception as e:
-                    MySpider.result = e
-                    raise
+                crawler.get_item_pipeline(DefaultSpider)
 
         crawler = get_raw_crawler(MySpider, BASE_SETTINGS)
         with pytest.raises(RuntimeError):
-            yield crawler.crawl()
+            await crawler.crawl_async()
 
-    @inline_callbacks_test
-    def test_get_spider_middleware(self):
+    @coroutine_test
+    async def test_get_spider_middleware(self) -> None:
         class ParentSpiderMiddleware:
             pass
 
         class TrackingSpiderMiddleware(ParentSpiderMiddleware):
-            instances = []
+            instances: ClassVar[list[TrackingSpiderMiddleware]] = []
 
             def __init__(self):
                 TrackingSpiderMiddleware.instances.append(self)
 
         class MySpider(Spider):
             name = "myspider"
+            cls: ClassVar[type[Any]]
+            result: ClassVar[Any]
 
             @classmethod
             def from_crawler(cls, crawler):
@@ -448,18 +511,18 @@ class TestCrawler(TestBaseCrawler):
 
         crawler = get_raw_crawler(MySpider, settings)
         MySpider.cls = TrackingSpiderMiddleware
-        yield crawler.crawl()
+        await crawler.crawl_async()
         assert len(TrackingSpiderMiddleware.instances) == 1
         assert MySpider.result == TrackingSpiderMiddleware.instances[-1]
 
         crawler = get_raw_crawler(MySpider, settings)
         MySpider.cls = DefaultSpider
-        yield crawler.crawl()
+        await crawler.crawl_async()
         assert MySpider.result is None
 
         crawler = get_raw_crawler(MySpider, settings)
         MySpider.cls = ParentSpiderMiddleware
-        yield crawler.crawl()
+        await crawler.crawl_async()
         assert MySpider.result == TrackingSpiderMiddleware.instances[-1]
 
         class ChildSpiderMiddleware(TrackingSpiderMiddleware):
@@ -467,34 +530,30 @@ class TestCrawler(TestBaseCrawler):
 
         crawler = get_raw_crawler(MySpider, settings)
         MySpider.cls = ChildSpiderMiddleware
-        yield crawler.crawl()
+        await crawler.crawl_async()
         assert MySpider.result is None
 
-    def test_get_spider_middleware_not_crawling(self):
+    def test_get_spider_middleware_not_crawling(self) -> None:
         crawler = get_raw_crawler(settings_dict=BASE_SETTINGS)
         with pytest.raises(RuntimeError):
             crawler.get_spider_middleware(DefaultSpider)
 
-    @inline_callbacks_test
-    def test_get_spider_middleware_no_engine(self):
+    @coroutine_test
+    async def test_get_spider_middleware_no_engine(self) -> None:
         class MySpider(Spider):
             name = "myspider"
 
             @classmethod
             def from_crawler(cls, crawler):
-                try:
-                    crawler.get_spider_middleware(DefaultSpider)
-                except Exception as e:
-                    MySpider.result = e
-                    raise
+                crawler.get_spider_middleware(DefaultSpider)
 
         crawler = get_raw_crawler(MySpider, BASE_SETTINGS)
         with pytest.raises(RuntimeError):
-            yield crawler.crawl()
+            await crawler.crawl_async()
 
 
 class TestSpiderSettings:
-    def test_spider_custom_settings(self):
+    def test_spider_custom_settings(self) -> None:
         class MySpider(scrapy.Spider):
             name = "spider"
             custom_settings = {"AUTOTHROTTLE_ENABLED": True}
@@ -505,7 +564,7 @@ class TestSpiderSettings:
 
 
 class TestCrawlerLogging:
-    def test_no_root_handler_installed(self):
+    def test_no_root_handler_installed(self) -> None:
         handler = get_scrapy_root_handler()
         if handler is not None:
             logging.root.removeHandler(handler)
@@ -516,8 +575,22 @@ class TestCrawlerLogging:
         get_crawler(MySpider)
         assert get_scrapy_root_handler() is None
 
+    def test_spider_custom_settings_log_levels(self) -> None:
+        class MySpider(scrapy.Spider):
+            name = "spider"
+            custom_settings = {"LOG_LEVELS": {"httpx": "DEBUG"}}
+
+        try:
+            configure_logging()
+            assert logging.getLogger("httpx").level == logging.WARNING
+            get_crawler(MySpider)
+            assert logging.getLogger("httpx").level == logging.DEBUG
+        finally:
+            _uninstall_scrapy_root_handler()
+            logging.getLogger("httpx").setLevel(logging.NOTSET)
+
     @coroutine_test
-    async def test_spider_custom_settings_log_level(self, tmp_path):
+    async def test_spider_custom_settings_log_level(self, tmp_path: Path) -> None:
         log_file = Path(tmp_path, "log.txt")
         log_file.write_text("previous message\n", encoding="utf-8")
 
@@ -545,9 +618,13 @@ class TestCrawlerLogging:
 
         try:
             configure_logging()
-            assert get_scrapy_root_handler().level == logging.DEBUG
+            handler = get_scrapy_root_handler()
+            assert handler is not None
+            assert handler.level == logging.DEBUG
             crawler = get_crawler(MySpider)
-            assert get_scrapy_root_handler().level == logging.INFO
+            handler = get_scrapy_root_handler()
+            assert handler is not None
+            assert handler.level == logging.INFO
             await crawler.crawl_async()
         finally:
             _uninstall_scrapy_root_handler()
@@ -564,7 +641,7 @@ class TestCrawlerLogging:
         assert info_count == 1
         assert crawler.stats.get_value("log_count/DEBUG", 0) == 0
 
-    def test_spider_custom_settings_log_append(self, tmp_path):
+    def test_spider_custom_settings_log_append(self, tmp_path: Path) -> None:
         log_file = Path(tmp_path, "log.txt")
         log_file.write_text("previous message\n", encoding="utf-8")
 
@@ -588,709 +665,259 @@ class TestCrawlerLogging:
         assert "debug message" in logged
 
 
-class SpiderLoaderWithWrongInterface:
-    def unneeded_method(self):
-        pass
+class TestAsyncCrawlerProcessReactorlessHelpers:
+    """Unit tests for the reactorless shutdown helpers of AsyncCrawlerProcess.
 
-
-class TestCrawlerRunner(TestBaseCrawler):
-    def test_spider_manager_verify_interface(self):
-        settings = Settings(
-            {
-                "SPIDER_LOADER_CLASS": SpiderLoaderWithWrongInterface,
-            }
-        )
-        with pytest.raises(MultipleInvalid):
-            CrawlerRunner(settings)
-
-    def test_crawler_runner_accepts_dict(self):
-        runner = CrawlerRunner({"foo": "bar"})
-        assert runner.settings["foo"] == "bar"
-        self.assertOptionIsDefault(runner.settings, "RETRY_ENABLED")
-
-    def test_crawler_runner_accepts_None(self):
-        runner = CrawlerRunner()
-        self.assertOptionIsDefault(runner.settings, "RETRY_ENABLED")
-
-
-class TestAsyncCrawlerRunner(TestBaseCrawler):
-    def test_spider_manager_verify_interface(self):
-        settings = Settings(
-            {
-                "SPIDER_LOADER_CLASS": SpiderLoaderWithWrongInterface,
-            }
-        )
-        with pytest.raises(MultipleInvalid):
-            AsyncCrawlerRunner(settings)
-
-    def test_crawler_runner_accepts_dict(self):
-        runner = AsyncCrawlerRunner({"foo": "bar"})
-        assert runner.settings["foo"] == "bar"
-        self.assertOptionIsDefault(runner.settings, "RETRY_ENABLED")
-
-    def test_crawler_runner_accepts_None(self):
-        runner = AsyncCrawlerRunner()
-        self.assertOptionIsDefault(runner.settings, "RETRY_ENABLED")
-
-
-class TestCrawlerProcess(TestBaseCrawler):
-    def test_crawler_process_accepts_dict(self):
-        runner = CrawlerProcess({"foo": "bar"}, install_root_handler=False)
-        assert runner.settings["foo"] == "bar"
-        self.assertOptionIsDefault(runner.settings, "RETRY_ENABLED")
-
-    def test_crawler_process_accepts_None(self):
-        runner = CrawlerProcess(install_root_handler=False)
-        self.assertOptionIsDefault(runner.settings, "RETRY_ENABLED")
-
-
-@pytest.mark.only_asyncio
-class TestAsyncCrawlerProcess(TestBaseCrawler):
-    def test_crawler_process_accepts_dict(self, reactor_pytest: str) -> None:
-        runner = AsyncCrawlerProcess(
-            {"foo": "bar", "TWISTED_ENABLED": reactor_pytest != "none"},
-            install_root_handler=False,
-        )
-        assert runner.settings["foo"] == "bar"
-        self.assertOptionIsDefault(runner.settings, "RETRY_ENABLED")
-
-    @pytest.mark.requires_reactor  # can't pass TWISTED_ENABLED=False
-    def test_crawler_process_accepts_None(self) -> None:
-        runner = AsyncCrawlerProcess(install_root_handler=False)
-        self.assertOptionIsDefault(runner.settings, "RETRY_ENABLED")
-
-
-class ExceptionSpider(scrapy.Spider):
-    name = "exception"
-
-    @classmethod
-    def from_crawler(cls, crawler, *args, **kwargs):
-        raise ValueError("Exception in from_crawler method")
-
-
-class NoRequestsSpider(scrapy.Spider):
-    name = "no_request"
-
-    async def start(self):
-        return
-        yield
-
-
-@pytest.mark.requires_reactor
-class TestCrawlerRunnerHasSpider:
-    @staticmethod
-    def _runner():
-        return CrawlerRunner(get_reactor_settings())
-
-    @staticmethod
-    def _crawl(runner, spider):
-        return runner.crawl(spider)
-
-    @inline_callbacks_test
-    def test_crawler_runner_bootstrap_successful(self):
-        runner = self._runner()
-        yield self._crawl(runner, NoRequestsSpider)
-        assert not runner.bootstrap_failed
-
-    @inline_callbacks_test
-    def test_crawler_runner_bootstrap_successful_for_several(self):
-        runner = self._runner()
-        yield self._crawl(runner, NoRequestsSpider)
-        yield self._crawl(runner, NoRequestsSpider)
-        assert not runner.bootstrap_failed
-
-    @inline_callbacks_test
-    def test_crawler_runner_bootstrap_failed(self):
-        runner = self._runner()
-
-        try:
-            yield self._crawl(runner, ExceptionSpider)
-        except ValueError:
-            pass
-        else:
-            pytest.fail("Exception should be raised from spider")
-
-        assert runner.bootstrap_failed
-
-    @inline_callbacks_test
-    def test_crawler_runner_bootstrap_failed_for_several(self):
-        runner = self._runner()
-
-        try:
-            yield self._crawl(runner, ExceptionSpider)
-        except ValueError:
-            pass
-        else:
-            pytest.fail("Exception should be raised from spider")
-
-        yield self._crawl(runner, NoRequestsSpider)
-
-        assert runner.bootstrap_failed
-
-    @inline_callbacks_test
-    def test_crawler_runner_asyncio_enabled_true(
-        self, reactor_pytest: str
-    ) -> Generator[Deferred[Any], Any, None]:
-        if reactor_pytest != "asyncio":
-            runner = CrawlerRunner(
-                settings={
-                    "TWISTED_REACTOR": "twisted.internet.asyncioreactor.AsyncioSelectorReactor",
-                }
-            )
-            with pytest.raises(
-                Exception,
-                match=r"The installed reactor \(.*?\) does not match the requested one \(.*?\)",
-            ):
-                yield self._crawl(runner, NoRequestsSpider)
-        else:
-            CrawlerRunner(
-                settings={
-                    "TWISTED_REACTOR": "twisted.internet.asyncioreactor.AsyncioSelectorReactor",
-                }
-            )
-
-
-@pytest.mark.only_asyncio
-class TestAsyncCrawlerRunnerHasSpider(TestCrawlerRunnerHasSpider):
-    @staticmethod
-    def _runner():
-        return AsyncCrawlerRunner(get_reactor_settings())
-
-    @staticmethod
-    def _crawl(runner, spider):
-        return deferred_from_coro(runner.crawl(spider))
-
-    def test_crawler_runner_asyncio_enabled_true(self):
-        pytest.skip("This test is only for CrawlerRunner")
-
-
-class ScriptRunnerMixin(ABC):
-    @property
-    @abstractmethod
-    def script_dir(self) -> Path:
-        raise NotImplementedError
-
-    @staticmethod
-    def get_script_dir(name: str) -> Path:
-        return Path(__file__).parent.resolve() / name
-
-    def get_script_args(self, script_name: str, *script_args: str) -> list[str]:
-        script_path = self.script_dir / script_name
-        return [sys.executable, str(script_path), *script_args]
-
-    def run_script(self, script_name: str, *script_args: str) -> str:
-        args = self.get_script_args(script_name, *script_args)
-        p = subprocess.Popen(
-            args,
-            env=get_script_run_env(),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        _, stderr = p.communicate()
-        return stderr.decode("utf-8")
-
-
-class TestCrawlerProcessSubprocessBase(ScriptRunnerMixin):
-    """Common tests between CrawlerProcess and AsyncCrawlerProcess,
-    with the same file names and expectations.
+    These cover defensive branches that guard against shutdown races and that
+    are not reachable through a full process run.
     """
 
-    def test_simple(self):
-        log = self.run_script("simple.py")
-        assert "Spider closed (finished)" in log
-        assert (
-            "Using reactor: twisted.internet.asyncioreactor.AsyncioSelectorReactor"
-            in log
+    @staticmethod
+    def _bare_process(
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> tuple[AsyncCrawlerProcess, list[Any]]:
+        # AsyncCrawlerProcess.__init__ has global side effects (it installs a
+        # reactor import hook and an asyncio event loop), so build a bare
+        # instance and set only the attributes these helpers read. The shutdown
+        # handlers installed by these helpers are recorded for assertions
+        # instead of touching the real process-wide signal handlers.
+        installed_handlers: list[Any] = []
+        monkeypatch.setattr(
+            "scrapy.crawler.install_shutdown_handlers",
+            lambda handler, *args, **kwargs: installed_handlers.append(handler),
         )
-        assert "is_reactorless(): False" in log
+        return AsyncCrawlerProcess.__new__(AsyncCrawlerProcess), installed_handlers
 
-    def test_multi(self):
-        log = self.run_script("multi.py")
-        assert "Spider closed (finished)" in log
-        assert (
-            "Using reactor: twisted.internet.asyncioreactor.AsyncioSelectorReactor"
-            in log
-        )
-        assert "ReactorAlreadyInstalledError" not in log
+    @staticmethod
+    def _run_in_thread(target: Callable[[], None]) -> None:
+        # Run target in a dedicated thread so its event loop is not nested
+        # inside the event loop that may already be running the test session.
+        thread = threading.Thread(target=target)
+        thread.start()
+        thread.join()
 
-    def test_reactor_default(self):
-        log = self.run_script("reactor_default.py")
-        assert "Spider closed (finished)" not in log
-        assert (
-            "does not match the requested one "
-            "(twisted.internet.asyncioreactor.AsyncioSelectorReactor)"
-        ) in log
-
-    def test_asyncio_enabled_no_reactor(self):
-        log = self.run_script("asyncio_enabled_no_reactor.py")
-        assert "Spider closed (finished)" in log
-        assert (
-            "Using reactor: twisted.internet.asyncioreactor.AsyncioSelectorReactor"
-            in log
-        )
-        assert "RuntimeError" not in log
-
-    def test_asyncio_enabled_reactor(self):
-        log = self.run_script("asyncio_enabled_reactor.py")
-        assert "Spider closed (finished)" in log
-        assert (
-            "Using reactor: twisted.internet.asyncioreactor.AsyncioSelectorReactor"
-            in log
-        )
-        assert "RuntimeError" not in log
-
-    @pytest.mark.skipif(
-        parse_version(w3lib_version) >= parse_version("2.0.0"),
-        reason="w3lib 2.0.0 and later do not allow invalid domains.",
-    )
-    def test_ipv6_default_name_resolver(self):
-        log = self.run_script("default_name_resolver.py")
-        assert "Spider closed (finished)" in log
-        assert (
-            "'downloader/exception_type_count/scrapy.exceptions.CannotResolveHostError': 1,"
-            in log
-        )
-        assert (
-            "scrapy.exceptions.CannotResolveHostError: DNS lookup failed: no results for hostname lookup: ::1."
-            in log
-        )
-
-    def test_caching_hostname_resolver_ipv6(self):
-        log = self.run_script("caching_hostname_resolver_ipv6.py")
-        assert "Spider closed (finished)" in log
-        assert "scrapy.exceptions.CannotResolveHostError" not in log
-
-    def test_caching_hostname_resolver_finite_execution(
-        self, mockserver: MockServer
+    def test_signal_shutdown_reactorless_without_loop(
+        self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        log = self.run_script("caching_hostname_resolver.py", mockserver.url("/"))
-        assert "Spider closed (finished)" in log
-        assert "ERROR: Error downloading" not in log
-        assert "TimeoutError" not in log
-        assert "scrapy.exceptions.CannotResolveHostError" not in log
+        process, installed_handlers = self._bare_process(monkeypatch)
+        process._reactorless_loop = None
+        # No loop to schedule the shutdown task on, so it returns early, but it
+        # must still escalate the handler so a second signal forces a fast
+        # shutdown.
+        process._signal_shutdown_reactorless(signal.SIGINT, None)
+        assert installed_handlers == [process._signal_fast_shutdown_reactorless]
 
-    def test_twisted_reactor_asyncio(self):
-        log = self.run_script("twisted_reactor_asyncio.py")
-        assert "Spider closed (finished)" in log
-        assert (
-            "Using reactor: twisted.internet.asyncioreactor.AsyncioSelectorReactor"
-            in log
+    def test_signal_kill_reactorless_without_loop(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        process, installed_handlers = self._bare_process(monkeypatch)
+        process._reactorless_loop = None
+        process._reactorless_main_task = None
+        # No loop to cancel the main task on, so it returns early, but it must
+        # still ignore any further signals.
+        process._signal_kill_reactorless(signal.SIGINT, None)
+        assert installed_handlers == [signal.SIG_IGN]
+
+    def test_signal_kill_reactorless_without_main_task(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        process, installed_handlers = self._bare_process(monkeypatch)
+        loop = MagicMock()
+        process._reactorless_loop = loop
+        process._reactorless_main_task = None
+        # No main task to cancel, only the log message is scheduled.
+        process._signal_kill_reactorless(signal.SIGINT, None)
+        assert installed_handlers == [signal.SIG_IGN]
+        loop.call_soon_threadsafe.assert_called_once_with(
+            process._log_kill, signal.SIGINT
         )
 
-    def test_twisted_reactor_asyncio_custom_settings(self):
-        log = self.run_script("twisted_reactor_custom_settings.py")
-        assert "Spider closed (finished)" in log
-        assert (
-            "Using reactor: twisted.internet.asyncioreactor.AsyncioSelectorReactor"
-            in log
+    def test_signal_shutdown_reactorless_does_not_log_inline(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        process, _ = self._bare_process(monkeypatch)
+        loop = MagicMock()
+        process._reactorless_loop = loop
+        log_calls: list[int] = []
+        monkeypatch.setattr(process, "_log_shutdown", log_calls.append)
+        # A signal can land while the interrupted code is itself writing to
+        # the log stream, so logging from the handler would reenter that
+        # write; it must be scheduled on the loop instead of called directly.
+        process._signal_shutdown_reactorless(signal.SIGINT, None)
+        assert log_calls == []
+        loop.call_soon_threadsafe.assert_any_call(process._log_shutdown, signal.SIGINT)
+
+    def test_signal_kill_reactorless_does_not_log_inline(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        process, _ = self._bare_process(monkeypatch)
+        loop = MagicMock()
+        process._reactorless_loop = loop
+        process._reactorless_main_task = MagicMock()
+        log_calls: list[int] = []
+        monkeypatch.setattr(process, "_log_kill", log_calls.append)
+        process._signal_kill_reactorless(signal.SIGINT, None)
+        assert log_calls == []
+        loop.call_soon_threadsafe.assert_any_call(process._log_kill, signal.SIGINT)
+        # The cancellation itself is delayed, giving the log line above a
+        # moment to actually reach its output before the process exits.
+        loop.call_later.assert_any_call(
+            _DEFER_DELAY, process._reactorless_main_task.cancel
         )
 
-    def test_twisted_reactor_asyncio_custom_settings_same(self):
-        log = self.run_script("twisted_reactor_custom_settings_same.py")
-        assert "Spider closed (finished)" in log
-        assert (
-            "Using reactor: twisted.internet.asyncioreactor.AsyncioSelectorReactor"
-            in log
-        )
+    def test_shutdown_reactorless_main_task_already_done(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        process, _ = self._bare_process(monkeypatch)
+        process._stop_after_crawl = False
 
-    @pytest.mark.requires_uvloop
-    def test_custom_loop_asyncio(self):
-        log = self.run_script("asyncio_custom_loop.py")
-        assert "Spider closed (finished)" in log
-        assert (
-            "Using reactor: twisted.internet.asyncioreactor.AsyncioSelectorReactor"
-            in log
-        )
-        assert "Using asyncio event loop: uvloop.Loop" in log
+        async def noop(*args: Any, **kwargs: Any) -> None:
+            return None
 
-    @pytest.mark.requires_uvloop
-    def test_custom_loop_asyncio_deferred_signal(self):
-        log = self.run_script("asyncio_deferred_signal.py", "uvloop.Loop")
-        assert "Spider closed (finished)" in log
-        assert (
-            "Using reactor: twisted.internet.asyncioreactor.AsyncioSelectorReactor"
-            in log
-        )
-        assert "Using asyncio event loop: uvloop.Loop" in log
-        assert "async pipeline opened!" in log
+        monkeypatch.setattr(process, "stop", noop)
+        monkeypatch.setattr(process, "join", noop)
 
-    @pytest.mark.requires_uvloop
-    def test_asyncio_enabled_reactor_same_loop(self):
-        log = self.run_script("asyncio_enabled_reactor_same_loop.py")
-        assert "Spider closed (finished)" in log
-        assert (
-            "Using reactor: twisted.internet.asyncioreactor.AsyncioSelectorReactor"
-            in log
-        )
-        assert "Using asyncio event loop: uvloop.Loop" in log
+        def run() -> None:
+            loop = asyncio.new_event_loop()
+            try:
+                main_task: asyncio.Future[None] = loop.create_future()
+                main_task.set_result(None)
+                process._reactorless_main_task = main_task
+                # The main task is already done, so it is not cancelled.
+                loop.run_until_complete(process._shutdown_reactorless(mode="graceful"))
+                assert not main_task.cancelled()
+            finally:
+                loop.close()
 
-    @pytest.mark.requires_uvloop
-    def test_asyncio_enabled_reactor_different_loop(self):
-        log = self.run_script("asyncio_enabled_reactor_different_loop.py")
-        assert "Spider closed (finished)" not in log
-        assert (
-            "does not match the one specified in the ASYNCIO_EVENT_LOOP "
-            "setting (uvloop.Loop)"
-        ) in log
+        self._run_in_thread(run)
 
-    def test_default_loop_asyncio_deferred_signal(self):
-        log = self.run_script("asyncio_deferred_signal.py")
-        assert "Spider closed (finished)" in log
-        assert (
-            "Using reactor: twisted.internet.asyncioreactor.AsyncioSelectorReactor"
-            in log
-        )
-        assert "Using asyncio event loop: uvloop.Loop" not in log
-        assert "async pipeline opened!" in log
+    def test_cancel_all_tasks_logs_task_exception(self) -> None:
+        contexts: list[dict[str, Any]] = []
+        task_was_cancelled: list[bool] = []
 
-    def test_args_change_settings(self):
-        log = self.run_script("args_settings.py")
-        assert "Spider closed (finished)" in log
-        assert "The value of FOO is 42" in log
+        def run() -> None:
+            loop = asyncio.new_event_loop()
+            loop.set_exception_handler(lambda _loop, context: contexts.append(context))
 
-    def test_shutdown_graceful(self):
-        sig = signal.SIGINT if sys.platform != "win32" else signal.SIGBREAK
-        args = self.get_script_args("sleeping.py", "3")
-        p = PopenSpawn(args, timeout=5)
-        p.expect_exact("Spider opened")
-        p.expect_exact("Crawled (200)")
-        p.kill(sig)
-        p.expect_exact("shutting down gracefully")
-        p.expect_exact("Spider closed (shutdown)")
-        p.wait()
+            async def fail_on_cancel() -> None:
+                try:
+                    await asyncio.sleep(10)
+                except asyncio.CancelledError:
+                    raise RuntimeError("boom")
 
-    @inline_callbacks_test
-    def test_shutdown_forced(self):
-        sig = signal.SIGINT if sys.platform != "win32" else signal.SIGBREAK
-        args = self.get_script_args("sleeping.py", "10")
-        p = PopenSpawn(args, timeout=5)
-        p.expect_exact("Spider opened")
-        p.expect_exact("Crawled (200)")
-        p.kill(sig)
-        p.expect_exact("shutting down gracefully")
-        # sending the second signal too fast often causes problems
-        d = Deferred()
-        call_later(0.01, d.callback, None)
-        yield d
-        p.kill(sig)
-        p.expect_exact("forcing unclean shutdown")
-        p.wait()
+            try:
+                task = loop.create_task(fail_on_cancel())
+                # Let the task start and suspend on the sleep so the
+                # cancellation is raised inside its body and turned into a
+                # RuntimeError rather than cancelling the task cleanly.
+                loop.run_until_complete(asyncio.sleep(0))
+                AsyncCrawlerProcess._cancel_all_tasks(loop)
+                task_was_cancelled.append(task.cancelled())
+            finally:
+                loop.close()
 
+        self._run_in_thread(run)
 
-class TestCrawlerProcessSubprocess(TestCrawlerProcessSubprocessBase):
-    @property
-    def script_dir(self) -> Path:
-        return self.get_script_dir("CrawlerProcess")
-
-    def test_reactor_default_twisted_reactor_select(self):
-        log = self.run_script("reactor_default_twisted_reactor_select.py")
-        if platform.system() in ["Windows", "Darwin"]:
-            # The goal of this test function is to test that, when a reactor is
-            # installed (the default one here) and a different reactor is
-            # configured (select here), an error raises.
-            #
-            # In Windows the default reactor is the select reactor, so that
-            # error does not raise.
-            #
-            # If that ever becomes the case on more platforms (i.e. if Linux
-            # also starts using the select reactor by default in a future
-            # version of Twisted), then we will need to rethink this test.
-            assert "Spider closed (finished)" in log
-        else:
-            assert "Spider closed (finished)" not in log
-            assert (
-                "does not match the requested one "
-                "(twisted.internet.selectreactor.SelectReactor)"
-            ) in log
-
-    def test_reactor_select(self):
-        log = self.run_script("reactor_select.py")
-        assert "Spider closed (finished)" not in log
-        assert (
-            "does not match the requested one "
-            "(twisted.internet.asyncioreactor.AsyncioSelectorReactor)"
-        ) in log
-
-    def test_reactor_select_twisted_reactor_select(self):
-        log = self.run_script("reactor_select_twisted_reactor_select.py")
-        assert "Spider closed (finished)" in log
-        assert "ReactorAlreadyInstalledError" not in log
-
-    def test_reactor_select_subclass_twisted_reactor_select(self):
-        log = self.run_script("reactor_select_subclass_twisted_reactor_select.py")
-        assert "Spider closed (finished)" not in log
-        assert (
-            "does not match the requested one "
-            "(twisted.internet.selectreactor.SelectReactor)"
-        ) in log
-
-    def test_twisted_reactor_select(self):
-        log = self.run_script("twisted_reactor_select.py")
-        assert "Spider closed (finished)" in log
-        assert "Using reactor: twisted.internet.selectreactor.SelectReactor" in log
-
-    @pytest.mark.skipif(
-        platform.system() == "Windows", reason="PollReactor is not supported on Windows"
-    )
-    def test_twisted_reactor_poll(self):
-        log = self.run_script("twisted_reactor_poll.py")
-        assert "Spider closed (finished)" in log
-        assert "Using reactor: twisted.internet.pollreactor.PollReactor" in log
-
-    def test_twisted_reactor_asyncio_custom_settings_conflict(self):
-        log = self.run_script("twisted_reactor_custom_settings_conflict.py")
-        assert "Using reactor: twisted.internet.selectreactor.SelectReactor" in log
-        assert (
-            "(twisted.internet.selectreactor.SelectReactor) does not match the requested one"
-            in log
-        )
-
-    def test_reactorless(self):
-        log = self.run_script("reactorless.py")
-        assert (
-            "RuntimeError: CrawlerProcess doesn't support TWISTED_ENABLED=False" in log
+        # The task raised instead of being cancelled, so its exception is
+        # reported to the loop exception handler.
+        assert task_was_cancelled == [False]
+        assert any(
+            context.get("message")
+            == "unhandled exception during AsyncCrawlerProcess shutdown"
+            for context in contexts
         )
 
 
-class TestAsyncCrawlerProcessSubprocess(TestCrawlerProcessSubprocessBase):
-    @property
-    def script_dir(self) -> Path:
-        return self.get_script_dir("AsyncCrawlerProcess")
-
-    def test_twisted_reactor_custom_settings_select(self):
-        log = self.run_script("twisted_reactor_custom_settings_select.py")
-        assert "Spider closed (finished)" not in log
-        assert (
-            "(twisted.internet.asyncioreactor.AsyncioSelectorReactor) "
-            "does not match the requested one "
-            "(twisted.internet.selectreactor.SelectReactor)"
-        ) in log
-
-    @pytest.mark.requires_uvloop
-    def test_asyncio_enabled_reactor_same_loop(self):
-        log = self.run_script("asyncio_custom_loop_custom_settings_same.py")
-        assert "Spider closed (finished)" in log
-        assert (
-            "Using reactor: twisted.internet.asyncioreactor.AsyncioSelectorReactor"
-            in log
-        )
-        assert "Using asyncio event loop: uvloop.Loop" in log
-
-    @pytest.mark.requires_uvloop
-    def test_asyncio_enabled_reactor_different_loop(self):
-        log = self.run_script("asyncio_custom_loop_custom_settings_different.py")
-        assert "Spider closed (finished)" not in log
-        assert (
-            "does not match the one specified in the ASYNCIO_EVENT_LOOP "
-            "setting (uvloop.Loop)"
-        ) in log
-
-    def test_reactorless_simple(self):
-        log = self.run_script("reactorless_simple.py")
-        assert "Not using a Twisted reactor" in log
-        assert "Spider closed (finished)" in log
-        assert "is_reactorless(): True" in log
-        assert "ERROR: " not in log
-        assert "WARNING: " not in log
-
-    def test_reactorless_datauri(self):
-        log = self.run_script("reactorless_datauri.py")
-        assert "Not using a Twisted reactor" in log
-        assert "Spider closed (finished)" in log
-        assert "{'data': 'foo'}" in log
-        assert "'item_scraped_count': 1" in log
-        assert "ERROR: " not in log
-        assert "WARNING: " not in log
-
-    def test_reactorless_import_hook(self):
-        log = self.run_script("reactorless_import_hook.py")
-        assert "Not using a Twisted reactor" in log
-        assert "Spider closed (finished)" in log
-        assert "ImportError: Import of twisted.internet.reactor is forbidden" in log
-
-    def test_reactorless_telnetconsole_default(self):
-        """By default TWISTED_ENABLED=False silently sets TELNETCONSOLE_ENABLED=False."""
-        log = self.run_script("reactorless_telnetconsole_default.py")
-        assert "Not using a Twisted reactor" in log
-        assert "Spider closed (finished)" in log
-        assert "The TelnetConsole extension requires a Twisted reactor" not in log
-        assert "scrapy.extensions.telnet.TelnetConsole" not in log
-
-    def test_reactorless_telnetconsole_disabled(self):
-        """Explicit TELNETCONSOLE_ENABLED=False, there are no warnings."""
-        log = self.run_script("reactorless_telnetconsole_disabled.py")
-        assert "Not using a Twisted reactor" in log
-        assert "Spider closed (finished)" in log
-        assert "The TelnetConsole extension requires a Twisted reactor" not in log
-        assert "scrapy.extensions.telnet.TelnetConsole" not in log
-
-    def test_reactorless_telnetconsole_enabled(self):
-        """Explicit TELNETCONSOLE_ENABLED=True, the user gets a warning."""
-        log = self.run_script("reactorless_telnetconsole_enabled.py")
-        assert "Not using a Twisted reactor" in log
-        assert "Spider closed (finished)" in log
-        assert "The TelnetConsole extension requires a Twisted reactor" in log
-
-    def test_reactorless_reactor(self):
-        log = self.run_script("reactorless_reactor.py")
-        assert (
-            "RuntimeError: TWISTED_ENABLED is False but a Twisted reactor is installed"
-            in log
-        )
-
-
-class TestCrawlerRunnerSubprocessBase(ScriptRunnerMixin):
-    """Common tests between CrawlerRunner and AsyncCrawlerRunner,
-    with the same file names and expectations.
+class TestCrawlerProcessBaseSignalHandlers:
+    """Unit tests for the Twisted-reactor shutdown handlers shared by
+    CrawlerProcess and AsyncCrawlerProcess.
     """
 
-    def test_simple(self):
-        log = self.run_script("simple.py")
-        assert "Spider closed (finished)" in log
-        assert (
-            "Using reactor: twisted.internet.asyncioreactor.AsyncioSelectorReactor"
-            in log
+    @staticmethod
+    def _bare_process(
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> tuple[CrawlerProcess, list[Any]]:
+        installed_handlers: list[Any] = []
+        monkeypatch.setattr(
+            "scrapy.crawler.install_shutdown_handlers",
+            lambda handler, *args, **kwargs: installed_handlers.append(handler),
         )
-        assert "is_reactorless(): False" in log
+        return CrawlerProcess.__new__(CrawlerProcess), installed_handlers
 
-    def test_multi_parallel(self):
-        log = self.run_script("multi_parallel.py")
-        assert "Spider closed (finished)" in log
-        assert (
-            "Using reactor: twisted.internet.asyncioreactor.AsyncioSelectorReactor"
-            in log
-        )
-        assert re.search(
-            r"Spider opened.+Spider opened.+Closing spider.+Closing spider",
-            log,
-            re.DOTALL,
-        )
+    def test_signal_shutdown_does_not_log_inline(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        process, _ = self._bare_process(monkeypatch)
+        reactor = MagicMock()
+        # No reactor may be installed yet in the test process, so
+        # twisted.internet may not have a "reactor" attribute to patch over.
+        monkeypatch.setattr("twisted.internet.reactor", reactor, raising=False)
+        log_calls: list[int] = []
+        monkeypatch.setattr(process, "_log_shutdown", log_calls.append)
+        # A signal can land while the interrupted code is itself writing to
+        # the log stream, so logging from the handler would reenter that
+        # write and raise, aborting the handler before it schedules the
+        # graceful stop; it must be scheduled on the reactor instead.
+        process._signal_shutdown(signal.SIGINT, None)
+        assert log_calls == []
+        reactor.callFromThread.assert_any_call(process._log_shutdown, signal.SIGINT)
+        reactor.callFromThread.assert_any_call(process._graceful_stop_reactor)
 
-    def test_multi_seq(self):
-        log = self.run_script("multi_seq.py")
-        assert "Spider closed (finished)" in log
-        assert (
-            "Using reactor: twisted.internet.asyncioreactor.AsyncioSelectorReactor"
-            in log
-        )
-        assert re.search(
-            r"Spider opened.+Closing spider.+Spider opened.+Closing spider",
-            log,
-            re.DOTALL,
-        )
-
-    @pytest.mark.requires_uvloop
-    def test_custom_loop_same(self):
-        log = self.run_script("custom_loop_same.py")
-        assert "Spider closed (finished)" in log
-        assert (
-            "Using reactor: twisted.internet.asyncioreactor.AsyncioSelectorReactor"
-            in log
-        )
-        assert "Using asyncio event loop: uvloop.Loop" in log
-
-    @pytest.mark.requires_uvloop
-    def test_custom_loop_different(self):
-        log = self.run_script("custom_loop_different.py")
-        assert "Spider closed (finished)" not in log
-        assert (
-            "does not match the one specified in the ASYNCIO_EVENT_LOOP "
-            "setting (uvloop.Loop)"
-        ) in log
+    def test_signal_kill_does_not_log_inline(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        process, _ = self._bare_process(monkeypatch)
+        reactor = MagicMock()
+        monkeypatch.setattr("twisted.internet.reactor", reactor, raising=False)
+        log_calls: list[int] = []
+        monkeypatch.setattr(process, "_log_kill", log_calls.append)
+        process._signal_kill(signal.SIGINT, None)
+        assert log_calls == []
+        reactor.callFromThread.assert_any_call(process._log_kill, signal.SIGINT)
+        reactor.callLater.assert_any_call(_DEFER_DELAY, process._stop_reactor)
 
 
-class TestCrawlerRunnerSubprocess(TestCrawlerRunnerSubprocessBase):
-    @property
-    def script_dir(self) -> Path:
-        return self.get_script_dir("CrawlerRunner")
-
-    def test_explicit_default_reactor(self):
-        log = self.run_script("explicit_default_reactor.py")
-        assert "Spider closed (finished)" in log
-        assert (
-            "Using reactor: twisted.internet.asyncioreactor.AsyncioSelectorReactor"
-            not in log
-        )
-
-    def test_response_ip_address(self):
-        log = self.run_script("ip_address.py")
-        assert "INFO: Spider closed (finished)" in log
-        assert "INFO: Host: not.a.real.domain" in log
-        assert "INFO: Type: <class 'ipaddress.IPv4Address'>" in log
-        assert "INFO: IP address: 127.0.0.1" in log
-
-    def test_change_default_reactor(self):
-        log = self.run_script("change_reactor.py")
-        assert (
-            "DEBUG: Using reactor: twisted.internet.asyncioreactor.AsyncioSelectorReactor"
-            in log
-        )
-        assert "DEBUG: Using asyncio event loop" in log
-
-    def test_reactorless(self):
-        log = self.run_script("reactorless.py")
-        assert (
-            "RuntimeError: CrawlerRunner doesn't support TWISTED_ENABLED=False" in log
-        )
-
-
-class TestAsyncCrawlerRunnerSubprocess(TestCrawlerRunnerSubprocessBase):
-    @property
-    def script_dir(self) -> Path:
-        return self.get_script_dir("AsyncCrawlerRunner")
-
-    def test_simple_default_reactor(self):
-        log = self.run_script("simple_default_reactor.py")
-        assert "Spider closed (finished)" not in log
-        assert (
-            "RuntimeError: When TWISTED_ENABLED is True, "
-            "AsyncCrawlerRunner requires that the installed Twisted reactor"
-        ) in log
-
-    def test_reactorless_simple(self):
-        log = self.run_script("reactorless_simple.py")
-        assert "Not using a Twisted reactor" in log
-        assert "Spider closed (finished)" in log
-        assert "is_reactorless(): True" in log
-        assert "ERROR: " not in log
-        assert "WARNING: " not in log
-
-    def test_reactorless_datauri(self):
-        log = self.run_script("reactorless_datauri.py")
-        assert "Not using a Twisted reactor" in log
-        assert "Spider closed (finished)" in log
-        assert "{'data': 'foo'}" in log
-        assert "'item_scraped_count': 1" in log
-        assert "ERROR: " not in log
-        assert "WARNING: " not in log
-
-    def test_reactorless_reactor(self):
-        log = self.run_script("reactorless_reactor.py")
-        assert (
-            "RuntimeError: TWISTED_ENABLED is False but a Twisted reactor is installed"
-            in log
-        )
+class _AddVersionAddon:
+    def update_settings(self, settings: Settings) -> None:
+        settings.set("BOT_NAME", "addonbot", priority="addon")
+        if settings.getpriority("LOG_VERSIONS") == SETTINGS_PRIORITIES["default"]:
+            settings.add_to_list("LOG_VERSIONS", "itemadapter")
 
 
 @pytest.mark.parametrize(
-    ("settings", "items"),
+    ("settings", "bot", "items"),
     [
-        ({}, default_settings.LOG_VERSIONS),
-        ({"LOG_VERSIONS": ["itemadapter"]}, ["itemadapter"]),
-        ({"LOG_VERSIONS": []}, None),
+        ({}, "scrapybot", default_settings.LOG_VERSIONS),
+        ({"LOG_VERSIONS": ["itemadapter"]}, "scrapybot", ["itemadapter"]),
+        ({"LOG_VERSIONS": []}, "scrapybot", None),
+        (
+            {"ADDONS": {_AddVersionAddon: 0}},
+            "addonbot",
+            [*default_settings.LOG_VERSIONS, "itemadapter"],
+        ),
+        (
+            {"ADDONS": {_AddVersionAddon: 0}, "LOG_VERSIONS": ["w3lib"]},
+            "addonbot",
+            ["w3lib"],
+        ),
     ],
 )
-def test_log_scrapy_info(settings, items, caplog):
-    with caplog.at_level("INFO"):
-        CrawlerProcess(settings, install_root_handler=False)
+def test_log_scrapy_info(
+    settings: dict[str, Any],
+    bot: str,
+    items: list[str] | None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level("INFO", logger="scrapy.utils.log"):
+        get_crawler(settings_dict=settings)
+    records = [r for r in caplog.records if r.name == "scrapy.utils.log"]
     assert (
-        caplog.records[0].getMessage()
-        == f"Scrapy {scrapy.__version__} started (bot: scrapybot)"
-    ), repr(caplog.records[0].msg)
+        records[0].getMessage() == f"Scrapy {scrapy.__version__} started (bot: {bot})"
+    )
     if not items:
-        assert len(caplog.records) == 1
+        assert len(records) == 1
         return
-    version_string = caplog.records[1].getMessage()
+    version_string = records[1].getMessage()
     expected_items_pattern = "',\n '".join(
         f"{item}': '[^']+('\n +'[^']+)*" for item in items
     )
@@ -1306,3 +933,245 @@ async def test_deprecated_crawler_stop() -> None:
         ScrapyDeprecationWarning, match=r"Crawler.stop\(\) is deprecated"
     ):
         await maybe_deferred_to_future(crawler.stop())
+
+
+@coroutine_test
+async def test_crawler_stop_async_invalid_mode() -> None:
+    crawler = get_crawler(DefaultSpider)
+    with pytest.raises(ValueError, match=r"Unknown stop mode"):
+        await crawler.stop_async(mode="invalid")  # type: ignore[arg-type]
+
+
+@coroutine_test
+async def test_crawler_graceful_stop_created_engine_is_noop() -> None:
+    crawler = get_crawler(DefaultSpider)
+    crawler.crawling = True
+
+    class DummyEngine:
+        state = EngineState.CREATED
+        called = False
+
+        async def stop_async(self, *, mode: str = "graceful") -> None:
+            self.called = True
+
+    dummy_engine = DummyEngine()
+    crawler.engine = dummy_engine  # type: ignore[assignment]
+
+    await crawler.stop_async(mode="graceful")
+
+    assert dummy_engine.called is False
+
+
+@coroutine_test
+async def test_crawler_force_stop_falls_back_to_fast(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    crawler = get_crawler(DefaultSpider)
+
+    class DummyEngine:
+        state = EngineState.RUNNING
+        called_mode: str | None = None
+
+        async def stop_async(self, *, mode: str = "graceful") -> None:
+            self.called_mode = mode
+
+    dummy_engine = DummyEngine()
+    crawler.engine = dummy_engine  # type: ignore[assignment]
+
+    with caplog.at_level(logging.WARNING):
+        await crawler.stop_async(mode="force")
+
+    assert dummy_engine.called_mode == "fast"
+    assert "Falling back to fast stop" in caplog.text
+
+
+@coroutine_test
+async def test_crawler_force_stop_uses_force_callback() -> None:
+    crawler = get_crawler(DefaultSpider)
+    called = False
+
+    def force_stop_callback() -> None:
+        nonlocal called
+        called = True
+
+    crawler._set_force_stop_callback(force_stop_callback)
+    await crawler.stop_async(mode="force")
+    assert called
+
+
+@coroutine_test
+async def test_crawler_stop_async_without_engine_is_noop() -> None:
+    crawler = get_crawler(DefaultSpider)
+    crawler.crawling = True
+
+    await crawler.stop_async(mode="graceful")
+
+    assert crawler.crawling is False
+
+
+@pytest.mark.requires_reactor
+@coroutine_test
+async def test_crawler_process_force_stop_via_public_crawler_api() -> None:
+    crawler_process = CrawlerProcess({"LOG_INSTALL_ROOT_HANDLER": False})
+    called = False
+
+    def stop_reactor(_: Any = None) -> None:
+        nonlocal called
+        called = True
+
+    crawler_process._stop_reactor = stop_reactor  # type: ignore[method-assign]
+    crawler = crawler_process.create_crawler(DefaultSpider)
+
+    await crawler.stop_async(mode="force")
+
+    assert called
+
+
+@pytest.mark.only_asyncio
+@pytest.mark.requires_reactor
+@coroutine_test
+async def test_async_crawler_process_force_stop_reactor_enabled_via_public_crawler_api() -> (
+    None
+):
+    crawler_process = AsyncCrawlerProcess(
+        {"TWISTED_REACTOR_ENABLED": True, "LOG_INSTALL_ROOT_HANDLER": False},
+    )
+    called = False
+
+    def stop_reactor(_: Any = None) -> None:
+        nonlocal called
+        called = True
+
+    crawler_process._stop_reactor = stop_reactor  # type: ignore[method-assign]
+    crawler = crawler_process.create_crawler(DefaultSpider)
+
+    await crawler.stop_async(mode="force")
+
+    assert called
+
+
+@pytest.mark.only_asyncio
+@coroutine_test
+async def test_async_crawler_process_force_stop_reactorless_without_main_task(
+    reactor_pytest: str,
+) -> None:
+    if reactor_pytest != "none":
+        pytest.skip("This test is only for --reactor=none")
+
+    crawler_process = AsyncCrawlerProcess(
+        {"TWISTED_REACTOR_ENABLED": False, "LOG_INSTALL_ROOT_HANDLER": False},
+    )
+    assert crawler_process._reactorless_loop is not None
+    assert crawler_process._reactorless_main_task is None
+    crawler = crawler_process.create_crawler(DefaultSpider)
+
+    await crawler.stop_async(mode="force")
+
+
+@pytest.mark.only_asyncio
+@coroutine_test
+async def test_async_crawler_process_force_stop_reactorless_without_loop(
+    reactor_pytest: str,
+) -> None:
+    if reactor_pytest != "none":
+        pytest.skip("This test is only for --reactor=none")
+
+    crawler_process = AsyncCrawlerProcess(
+        {"TWISTED_REACTOR_ENABLED": False, "LOG_INSTALL_ROOT_HANDLER": False},
+    )
+    crawler_process._reactorless_loop = None
+    crawler_process._reactorless_main_task = None
+    crawler = crawler_process.create_crawler(DefaultSpider)
+
+    await crawler.stop_async(mode="force")
+
+
+@pytest.mark.only_asyncio
+@coroutine_test
+async def test_async_crawler_process_force_stop_reactorless_with_task(
+    reactor_pytest: str,
+) -> None:
+    if reactor_pytest != "none":
+        pytest.skip("This test is only for --reactor=none")
+
+    crawler_process = AsyncCrawlerProcess(
+        {"TWISTED_REACTOR_ENABLED": False, "LOG_INSTALL_ROOT_HANDLER": False},
+    )
+
+    class DummyLoop:
+        callback = None
+
+        def call_soon_threadsafe(self, callback) -> None:
+            self.callback = callback
+
+    class DummyTask:
+        called = False
+
+        def cancel(self) -> None:
+            self.called = True
+
+    loop = DummyLoop()
+    task = DummyTask()
+    crawler_process._reactorless_loop = cast("asyncio.AbstractEventLoop", loop)
+    crawler_process._reactorless_main_task = cast("asyncio.Future[None]", task)
+    crawler = crawler_process.create_crawler(DefaultSpider)
+
+    await crawler.stop_async(mode="force")
+
+    assert loop.callback is not None
+    loop.callback()
+    assert task.called is True
+
+
+def test_async_crawler_process_schedule_reactorless_shutdown_without_loop() -> None:
+    crawler_process = object.__new__(AsyncCrawlerProcess)
+    crawler_process._reactorless_loop = None
+
+    crawler_process._schedule_reactorless_shutdown(
+        mode="graceful", signum=signal.SIGINT
+    )
+
+
+def test_async_crawler_process_schedule_reactorless_shutdown_runtime_error() -> None:
+    crawler_process = object.__new__(AsyncCrawlerProcess)
+
+    class DummyLoop:
+        scheduled = False
+        create_task_called = False
+
+        def call_soon_threadsafe(self, callback, *args) -> None:
+            self.scheduled = True
+            callback(*args)
+
+        def create_task(self, coro) -> None:
+            self.create_task_called = True
+            raise RuntimeError("event loop is closing")
+
+    class DummyCoro:
+        closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    loop = DummyLoop()
+    coro = DummyCoro()
+    called_mode: str | None = None
+
+    def shutdown_reactorless(*, mode: str) -> DummyCoro:
+        nonlocal called_mode
+        called_mode = mode
+        return coro
+
+    crawler_process._reactorless_loop = cast("asyncio.AbstractEventLoop", loop)
+    with patch.object(
+        crawler_process, "_shutdown_reactorless", new=shutdown_reactorless
+    ):
+        crawler_process._schedule_reactorless_shutdown(
+            mode="graceful", signum=signal.SIGINT
+        )
+
+    assert called_mode == "graceful"
+
+    assert loop.scheduled
+    assert loop.create_task_called
+    assert coro.closed

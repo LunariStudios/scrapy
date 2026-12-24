@@ -8,12 +8,18 @@ See documentation in docs/topics/request-response.rst
 from __future__ import annotations
 
 import inspect
+import itertools
+import secrets
+import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import (
     TYPE_CHECKING,
     Any,
-    AnyStr,
     Concatenate,
     NoReturn,
+    NotRequired,
+    Self,
     TypeAlias,
     TypedDict,
     TypeVar,
@@ -31,17 +37,65 @@ from scrapy.utils.python import to_bytes
 from scrapy.utils.trackref import object_ref
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping
+    from collections.abc import Callable, Generator, Iterable, Mapping
 
     from twisted.python.failure import Failure
 
-    # typing.NotRequired and typing.Self require Python 3.11
-    from typing_extensions import NotRequired, Self
-
     # circular import
+    from scrapy.crawler import Crawler
     from scrapy.http import Response
 
     CallbackT: TypeAlias = Callable[Concatenate[Response, ...], Any]
+
+
+# Crawler for the callback, coroutine pipeline method or Spider.start()
+# call currently executing, if any. Lets Request.__await__() schedule
+# itself without needing a crawler reference passed in explicitly.
+_active_crawler: ContextVar[Crawler | None] = ContextVar(
+    "_active_crawler", default=None
+)
+
+# Whether a download handler's download_request() is currently executing.
+# Download handlers must never await a Request or call download_async(),
+# so Request.__await__() checks this instead of just relying on whatever
+# _active_crawler happens to be set to.
+_in_download_handler: ContextVar[bool] = ContextVar(
+    "_in_download_handler", default=False
+)
+
+
+@contextmanager
+def _active_crawler_scope(crawler: Crawler) -> Generator[None, None, None]:
+    """Set _active_crawler to *crawler* for the duration of the block.
+
+    Restores the previous value with set() instead of reset(), and only where
+    the value set here is still in place: the block may be exited from an
+    unrelated context, e.g. when an abandoned coroutine is garbage-collected,
+    where the token from the original set() is invalid and the current value
+    belongs to that context.
+    """
+    previous = _active_crawler.get()
+    _active_crawler.set(crawler)
+    try:
+        yield
+    finally:
+        if _active_crawler.get() is crawler:
+            _active_crawler.set(previous)
+
+
+@contextmanager
+def _in_download_handler_scope() -> Generator[None, None, None]:
+    """Set _in_download_handler to True for the duration of the block.
+
+    See _active_crawler_scope() for how the previous value is restored.
+    """
+    previous = _in_download_handler.get()
+    _in_download_handler.set(True)
+    try:
+        yield
+    finally:
+        if _in_download_handler.get():
+            _in_download_handler.set(previous)
 
 
 class VerboseCookie(TypedDict):
@@ -52,10 +106,18 @@ class VerboseCookie(TypedDict):
     secure: NotRequired[bool]
 
 
-CookiesT: TypeAlias = dict[str, str] | list[VerboseCookie]
+CookiesT: TypeAlias = (
+    dict[str | bytes, str | bytes | bool | float | int] | list[VerboseCookie]
+)
 
 
 RequestTypeVar = TypeVar("RequestTypeVar", bound="Request")
+
+# Request IDs are unique across processes: process start time in milliseconds,
+# 48 random bits, and a 40-bit per-process counter.
+_request_ids = itertools.count(
+    (time.time_ns() // 1_000_000 << 88) | (secrets.randbits(48) << 40)
+)
 
 
 def NO_CALLBACK(*args: Any, **kwargs: Any) -> NoReturn:
@@ -84,24 +146,55 @@ def NO_CALLBACK(*args: Any, **kwargs: Any) -> NoReturn:
 
 class Request(object_ref):
     """Represents an HTTP request, which is usually generated in a Spider and
-    executed by the Downloader, thus generating a :class:`~scrapy.http.Response`.
+    executed by the Downloader, thus generating a
+    :class:`~scrapy.http.Response`.
+
+    *url* is the URL of the request. If it is invalid, :exc:`ValueError` is
+    raised.
+
+    *method* is the HTTP method of the request.
+
+    *headers* are the request headers. Header values can be strings, for
+    single-valued headers, or lists, for multi-valued headers. Headers with a
+    ``None`` value are not sent.
+
+    .. caution:: The :ref:`cookie middleware <cookies>` ignores cookies set
+        through the ``Cookie`` header. Use *cookies* instead.
+
+    *body* is the request body. A string body is encoded with *encoding*.
+
+    *cookies* are the request cookies, as a dict of cookie names and values or
+    as a list of dicts with a cookie each. See :ref:`cookies`.
+
+    *encoding* is used to percent-encode *url*, unless the
+    :reqmeta:`verbatim_url` request meta key is set, and to encode *body* if it
+    is a string.
+
+    *flags* is a list of labels for the request, which are included in log
+    messages about it.
+
+    *meta* and *cb_kwargs* are shallow copied into :attr:`meta` and
+    :attr:`cb_kwargs`.
+
+    *callback*, *errback*, *priority*, *dont_filter* and *parent_id* set the
+    attributes of the same name. Set *parent_id* when building a request on
+    behalf of another request, e.g. in a downloader middleware:
+    ``Request(url, parent_id=request.id)``.
     """
 
+    __attrs_and_slots = ("callback", "dont_filter", "errback", "method", "priority")
     attributes: tuple[str, ...] = (
         "url",
-        "callback",
-        "method",
         "headers",
         "body",
         "cookies",
         "meta",
         "encoding",
-        "priority",
-        "dont_filter",
-        "errback",
         "flags",
         "cb_kwargs",
         "readiness",
+        "parent_id",
+        *__attrs_and_slots,
     )
     """A tuple of :class:`str` objects containing the name of all public
     attributes of the class that are also keyword parameters of the
@@ -111,12 +204,32 @@ class Request(object_ref):
     :func:`~scrapy.utils.request.request_from_dict`.
     """
 
+    __slots__ = (
+        "__weakref__",
+        "_body",
+        "_cb_kwargs",
+        "_cookies",
+        "_encoding",
+        "_flags",
+        "_headers",
+        "_id",
+        "_meta",
+        "_url",
+        "readiness",
+        "parent_id",
+        *__attrs_and_slots,
+    )
+    del __attrs_and_slots
+
     def __init__(
         self,
         url: str,
         callback: CallbackT | None = None,
         method: str = "GET",
-        headers: Mapping[AnyStr, Any] | Iterable[tuple[AnyStr, Any]] | None = None,
+        headers: Mapping[str, Any]
+        | Mapping[bytes, Any]
+        | Iterable[tuple[str | bytes, Any]]
+        | None = None,
         body: bytes | str | None = None,
         cookies: CookiesT | None = None,
         meta: dict[str, Any] | None = None,
@@ -126,10 +239,13 @@ class Request(object_ref):
         errback: Callable[[Failure], Any] | None = None,
         flags: list[str] | None = None,
         cb_kwargs: dict[str, Any] | None = None,
+        parent_id: int | None = None,
         readiness: ReadinessConfig | dict[str, Any] | None = None,
     ) -> None:
+        self._id: int = next(_request_ids)
         self._encoding: str = encoding  # this one has to be set first
         self.method: str = str(method).upper()
+        self._meta: dict[str, Any] | None = dict(meta) if meta else None
         self._set_url(url)
         self._set_body(body)
         if not isinstance(priority, int):
@@ -158,7 +274,8 @@ class Request(object_ref):
         #:
         #: The callable must expect the response as its first parameter, and
         #: support any additional keyword arguments set through
-        #: :attr:`cb_kwargs`.
+        #: :attr:`cb_kwargs`. See :ref:`writing-callbacks` and
+        #: :ref:`callback-output`.
         #:
         #: In addition to an arbitrary callable, the following values are also
         #: supported:
@@ -179,8 +296,7 @@ class Request(object_ref):
         #:     raises exceptions for non-2xx responses by default, sending them
         #:     to the :attr:`errback` instead.
         #:
-        #: .. seealso::
-        #:     :ref:`topics-request-response-ref-request-callback-arguments`
+        #: .. seealso:: :ref:`callbacks`
         self.callback: CallbackT | None = callback
 
         #: :class:`~collections.abc.Callable` to handle exceptions raised
@@ -189,43 +305,73 @@ class Request(object_ref):
         #: The callable must expect a :exc:`~twisted.python.failure.Failure` as
         #: its first parameter.
         #:
-        #: .. seealso:: :ref:`topics-request-response-ref-errbacks`
+        #: .. seealso:: :ref:`errbacks`
         self.errback: Callable[[Failure], Any] | None = errback
 
-        self.cookies: CookiesT = cookies or {}
-        self.headers: Headers = Headers(headers or {}, encoding=encoding)
+        self._cookies: CookiesT | None = cookies or None
+        self._headers: Headers | None = (
+            Headers(headers, encoding=encoding) if headers else None
+        )
 
         #: Whether this request may be filtered out by :ref:`components
         #: <topics-components>` that support filtering out requests (``False``,
         #: default), or those components should not filter out this request
         #: (``True``).
         #:
-        #: This attribute is commonly set to ``True`` to prevent duplicate
-        #: requests from being filtered out.
+        #: The following built-in components check this attribute:
+        #:
+        #: -   The :ref:`scheduler <topics-scheduler>` uses it to skip
+        #:     duplicate request filtering (see
+        #:     :setting:`DUPEFILTER_CLASS`). When set to ``True``, the
+        #:     request is not checked against the duplicate filter,
+        #:     allowing requests that would otherwise be considered duplicates
+        #:     to be scheduled multiple times.
+        #: -   :class:`~scrapy.downloadermiddlewares.offsite.OffsiteMiddleware`
+        #:     uses it to allow requests to domains not in
+        #:     :attr:`~scrapy.Spider.allowed_domains`. To skip only the offsite
+        #:     filter without affecting other components, consider using the
+        #:     :reqmeta:`allow_offsite` request meta key instead.
+        #:
+        #: Third-party components may also use this attribute to decide whether
+        #: to filter out a request.
         #:
         #: When defining the start URLs of a spider through
         #: :attr:`~scrapy.Spider.start_urls`, this attribute is enabled by
         #: default. See :meth:`~scrapy.Spider.start`.
         self.dont_filter: bool = dont_filter
 
-        self._meta: dict[str, Any] | None = dict(meta) if meta else None
         self._cb_kwargs: dict[str, Any] | None = dict(cb_kwargs) if cb_kwargs else None
-        self.flags: list[str] = [] if flags is None else list(flags)
+        self._flags: list[str] | None = list(flags) if flags else None
+
+        self.parent_id: int | None = parent_id
+        """:attr:`id` of the request this request derives from, or ``None``.
+
+        Unless set explicitly, Scrapy sets it to the :attr:`id` of:
+
+        -   The original request, for requests created with :meth:`replace`
+            or :meth:`copy`, e.g. redirects and retries.
+
+        -   The request of the response, for requests created with
+            :meth:`Response.follow() <scrapy.http.Response.follow>` or
+            :meth:`~scrapy.http.Response.follow_all`.
+
+        -   The request whose callback or errback yielded the request.
+        """
 
         #: An optional :class:`~scrapy.readiness.ReadinessConfig` declaring
         #: prerequisites that must be satisfied before this request is
-        #: downloaded. The :ref:`scheduler <topics-scheduler>` owns evaluating
-        #: it, parking not-ready requests, and resuming them once ready.
-        #:
-        #: Accepts either a :class:`~scrapy.readiness.ReadinessConfig` or its
-        #: serialized ``dict`` form (so it survives scheduler persistence).
-        #: Rebuilding through the serialized form gives an independent copy,
-        #: so ``replace()``/``copy()`` and retries never share mutable config.
+        #: downloaded. Accepts either a config or its serialized dict form;
+        #: rebuilding through the serialized form gives an independent copy.
         if isinstance(readiness, ReadinessConfig):
             readiness = ReadinessConfig.from_state(readiness.to_state())
         elif isinstance(readiness, dict):
             readiness = ReadinessConfig.from_state(readiness)
         self.readiness: ReadinessConfig | None = readiness
+
+    @property
+    def id(self) -> int:
+        """Unique identifier of this request."""
+        return self._id
 
     @property
     def cb_kwargs(self) -> dict[str, Any]:
@@ -243,11 +389,17 @@ class Request(object_ref):
     def url(self) -> str:
         return self._url
 
+    def _url_is_verbatim(self) -> bool:
+        return bool(self._meta and self._meta.get("verbatim_url"))
+
     def _set_url(self, url: str) -> None:
         if not isinstance(url, str):
             raise TypeError(f"Request url must be str, got {type(url).__name__}")
 
-        self._url = safe_url_string(url, self.encoding)
+        if self._url_is_verbatim():
+            self._url = url
+        else:
+            self._url = safe_url_string(url, self.encoding)
 
         if (
             "://" not in self._url
@@ -261,14 +413,80 @@ class Request(object_ref):
         return self._body
 
     def _set_body(self, body: str | bytes | None) -> None:
-        self._body = b"" if body is None else to_bytes(body, self.encoding)
+        self._body = b"" if not body else to_bytes(body, self.encoding)
 
     @property
     def encoding(self) -> str:
         return self._encoding
 
+    @property
+    def flags(self) -> list[str]:
+        if self._flags is None:
+            self._flags = []
+        return self._flags
+
+    @flags.setter
+    def flags(self, value: list[str] | None) -> None:
+        self._flags = value
+
+    @property
+    def cookies(self) -> CookiesT:
+        if self._cookies is None:
+            self._cookies = {}
+        return self._cookies
+
+    @cookies.setter
+    def cookies(self, value: CookiesT | None) -> None:
+        self._cookies = value
+
+    @property
+    def headers(self) -> Headers:
+        if self._headers is None:
+            self._headers = Headers(encoding=self.encoding)
+        return self._headers
+
+    @headers.setter
+    def headers(
+        self,
+        value: Mapping[str, Any]
+        | Mapping[bytes, Any]
+        | Iterable[tuple[str | bytes, Any]]
+        | None,
+    ) -> None:
+        if isinstance(value, Headers):
+            self._headers = value
+        else:
+            self._headers = (
+                Headers(value, encoding=self.encoding) if value is not None else None
+            )
+
     def __repr__(self) -> str:
         return f"<{self.method} {self.url}>"
+
+    def __await__(self) -> Generator[Any, None, Response]:
+        """Send this request and return its response.
+
+        .. versionadded:: 2.20.0
+
+        See :ref:`inline-requests`.
+        """
+        if _in_download_handler.get():
+            raise RuntimeError(
+                "Request objects cannot be awaited from a download "
+                "handler; see DownloadHandlerProtocol"
+            )
+        if self.callback not in (None, NO_CALLBACK) or self.errback is not None:
+            raise ValueError(
+                "Cannot await a Request that has a callback or an errback set"
+            )
+        crawler = _active_crawler.get()
+        if crawler is None:
+            raise RuntimeError(
+                "Request objects can only be awaited from where coroutine "
+                "syntax is supported (see the Scrapy coroutines docs)"
+            )
+        self.callback = NO_CALLBACK
+        return crawler.engine.download_async(self).__await__()
 
     def copy(self) -> Self:
         return self.replace()
@@ -284,7 +502,18 @@ class Request(object_ref):
     def replace(
         self, *args: Any, cls: type[Request] | None = None, **kwargs: Any
     ) -> Request:
-        """Create a new Request with the same attributes except for those given new values"""
+        """Return a new request with the same attributes as this one, except
+        for those given new values as keyword arguments named after
+        :attr:`attributes`.
+
+        :attr:`cb_kwargs` and :attr:`meta` are :doc:`shallow copied
+        <library/copy>` unless given new values. The new request gets a new
+        :attr:`id`, and :attr:`parent_id` defaults to the :attr:`id` of this
+        request. *cls* sets the class of the new request.
+
+        See also :ref:`callback-data`.
+        """
+        kwargs.setdefault("parent_id", self.id)
         for x in self.attributes:
             kwargs.setdefault(x, getattr(self, x))
         if cls is None:
@@ -329,6 +558,20 @@ class Request(object_ref):
         request_kwargs.update(kwargs)
         return cls(**request_kwargs)
 
+    def to_curl(self) -> str:
+        """Return a string with a `cURL <https://curl.se/>`_ command equivalent
+        to this request.
+
+        Inverse of :meth:`from_curl`. See also
+        :func:`scrapy.utils.request.request_to_curl`.
+
+        .. versionadded:: 2.18.0
+        """
+        # Imported here to avoid a circular import.
+        from scrapy.utils.request import request_to_curl  # noqa: PLC0415
+
+        return request_to_curl(self)
+
     def to_dict(self, *, spider: scrapy.Spider | None = None) -> dict[str, Any]:
         """Return a dictionary containing the Request's data.
 
@@ -349,7 +592,8 @@ class Request(object_ref):
                 if callable(self.errback)
                 else self.errback
             ),
-            "headers": dict(self.headers),
+            "headers": {k: list(v) for k, v in self.headers.items()},
+            "id": self.id,
             "readiness": self.readiness.to_state() if self.readiness else None,
         }
         for attr in self.attributes:
@@ -372,4 +616,4 @@ def _find_method(obj: Any, func: Callable[..., Any]) -> str:
             # https://docs.python.org/3/reference/datamodel.html
             if obj_func.__func__ is func.__func__:
                 return name
-    raise ValueError(f"Function {func} is not an instance method in: {obj}")
+    raise ValueError(f"Function {func} is not an instance method in: {obj!r}")

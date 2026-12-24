@@ -5,9 +5,9 @@ Feed exports
 ============
 
 One of the most frequently required features when implementing scrapers is
-being able to store the scraped data properly and, quite often, that means
-generating an "export file" with the scraped data (commonly called "export
-feed") to be consumed by other systems.
+properly storing the scraped data and, quite often, that means generating an
+"export file" with the scraped data (commonly called an "export feed") to be
+consumed by other systems.
 
 Scrapy provides this functionality out of the box with the Feed Exports, which
 allows you to generate feeds with the scraped items, using multiple
@@ -31,7 +31,7 @@ For serializing the scraped data, the feed exports use the :ref:`Item exporters
 -   :ref:`topics-feed-format-csv`
 -   :ref:`topics-feed-format-xml`
 
-But you can also extend the supported format through the
+But you can also extend the supported formats through the
 :setting:`FEED_EXPORTERS` setting.
 
 .. _topics-feed-format-json:
@@ -92,28 +92,27 @@ Marshal
 -   Value for the ``format`` key in the :setting:`FEEDS` setting: ``marshal``
 -   Exporter used: :class:`~scrapy.exporters.MarshalItemExporter`
 
-
 .. _topics-feed-storage:
 
 Storages
 ========
 
-When using the feed exports you define where to store the feed using one or multiple URIs_
-(through the :setting:`FEEDS` setting). The feed exports supports multiple
-storage backend types which are defined by the URI scheme.
+When using the feed exports you define where to store the feed using one or
+multiple URIs_ (through the :setting:`FEEDS` setting). The feed exports support
+multiple storage backend types that are defined by the URI scheme.
 
 The storages backends supported out of the box are:
 
 -   :ref:`topics-feed-storage-fs`
--   :ref:`topics-feed-storage-ftp`
--   :ref:`topics-feed-storage-s3` (requires boto3_)
--   :ref:`topics-feed-storage-gcs` (requires `google-cloud-storage`_)
+-   :ref:`feed-storage-ftp`
+-   :ref:`feed-storage-ftps`
+-   :ref:`topics-feed-storage-s3` (requires the :ref:`s3 <extras>` extra)
+-   :ref:`topics-feed-storage-gcs` (requires the :ref:`gcs <extras>` extra)
 -   :ref:`topics-feed-storage-stdout`
 
-Some storage backends may be unavailable if the required external libraries are
-not available. For example, the S3 backend is only available if the boto3_
-library is installed.
-
+Some storage backends may be unavailable if the required :ref:`extras <extras>`
+are not installed. For example, the S3 backend requires the :ref:`s3 <extras>`
+extra.
 
 .. _topics-feed-uri-params:
 
@@ -126,8 +125,8 @@ being created. These parameters are:
 -   ``%(time)s`` - gets replaced by a timestamp when the feed is being created
 -   ``%(name)s`` - gets replaced by the spider name
 
-Any other named parameter gets replaced by the spider attribute of the same
-name. For example, ``%(site_id)s`` would get replaced by the ``spider.site_id``
+Any other named parameter is replaced by the spider attribute of the same name.
+For example, ``%(site_id)s`` would be replaced by the ``spider.site_id``
 attribute the moment the feed is being created.
 
 Here are some examples to illustrate:
@@ -142,6 +141,11 @@ Here are some examples to illustrate:
 
 .. note:: :ref:`Spider arguments <spiderargs>` become spider attributes, hence
           they can also be used as storage URI parameters.
+
+.. note:: Only ``%(...)s`` parameters are replaced. Any other percent
+          character is kept as-is, so percent-encoded URIs (e.g. ``%20`` for a
+          space or percent-encoded FTP credentials) and :class:`pathlib.Path`
+          keys containing ``%(...)s`` parameters both work as expected.
 
 
 .. _topics-feed-storage-backends:
@@ -160,33 +164,67 @@ The feeds are stored in the local filesystem.
 -   Example URI: ``file:///tmp/export.csv``
 -   Required external libraries: none
 
-Note that for the local filesystem storage (only) you can omit the scheme if
-you specify an absolute path like ``/tmp/export.csv`` (Unix systems only).
-Alternatively you can also use a :class:`pathlib.Path` object.
+Note that for the local filesystem storage you can omit the scheme if you
+specify a path (e.g. ``/tmp/export.csv``). Alternatively, you can use a
+:class:`pathlib.Path` object.
+
+Supported :ref:`modes <feed-mode>`: ``"append"``, ``"create"`` and
+``"overwrite"``. If :setting:`FEED_MODE` is ``None``, ``"append"`` is used.
 
 .. _topics-feed-storage-ftp:
+.. _feed-storage-ftp:
 
 FTP
 ---
 
-The feeds are stored in a FTP server.
+The feeds are stored on an FTP server.
 
 -   URI scheme: ``ftp``
 -   Example URI: ``ftp://user:pass@ftp.example.com/path/to/export.csv``
 -   Required external libraries: none
+
+FTP sends credentials and data in cleartext. Use :ref:`feed-storage-ftps`
+instead where possible.
 
 FTP supports two different connection modes: `active or passive
 <https://stackoverflow.com/a/1699163>`_. Scrapy uses the passive connection
 mode by default. To use the active connection mode instead, set the
 :setting:`FEED_STORAGE_FTP_ACTIVE` setting to ``True``.
 
-The default value for the ``overwrite`` key in the :setting:`FEEDS` for this
-storage backend is: ``True``.
+Supported :ref:`modes <feed-mode>`: ``"append"``, ``"create"`` and
+``"overwrite"``. If :setting:`FEED_MODE` is ``None``, ``"overwrite"`` is used.
 
-.. caution:: The value ``True`` in ``overwrite`` will cause you to lose the
-     previous version of your data.
+.. note:: Some FTP servers may not support appending to files (the ``APPE`` FTP
+          command).
+
+.. note:: FTP has no atomic create-if-absent command, so ``"create"`` is
+          best-effort: the target is checked for existence right before it is
+          written. Servers that do not support the ``SIZE`` command are
+          reported as not having the target.
 
 This storage backend uses :ref:`delayed file delivery <delayed-file-delivery>`.
+
+
+.. _feed-storage-ftps:
+
+FTPS
+----
+
+The feeds are stored in a FTP server, over a TLS connection, with the
+certificate of the server verified.
+
+.. versionadded:: 2.18.0
+
+-   URI scheme: ``ftps``
+-   Example URI: ``ftps://user:pass@ftp.example.com/path/to/export.csv``
+-   Required external libraries: none
+
+See :ref:`feed-storage-ftp` for connection modes, supported :ref:`modes
+<feed-mode>` and file delivery.
+
+.. note:: For SFTP, an unrelated protocol built on SSH, use
+          `scrapy-feedexporter-sftp
+          <https://github.com/scrapy-plugins/scrapy-feedexporter-sftp>`_.
 
 
 .. _topics-feed-storage-s3:
@@ -204,7 +242,7 @@ The feeds are stored on `Amazon S3`_.
 
     -   ``s3://aws_key:aws_secret@mybucket/path/to/export.csv``
 
--   Required external libraries: `boto3`_ >= 1.20.0
+-   Required extras: :ref:`s3 <extras>`
 
 The AWS credentials can be passed as user/password in the URI, or they can be
 passed through the following settings:
@@ -215,18 +253,19 @@ passed through the following settings:
 
 .. _temporary security credentials: https://docs.aws.amazon.com/IAM/latest/UserGuide/security-creds.html
 
-You can also define a custom ACL, custom endpoint, and region name for exported
-feeds using these settings:
+You can also define a custom ACL, custom endpoint, region name and connection
+pool size for exported feeds using these settings:
 
 -   :setting:`FEED_STORAGE_S3_ACL`
 -   :setting:`AWS_ENDPOINT_URL`
 -   :setting:`AWS_REGION_NAME`
+-   :setting:`AWS_MAX_POOL_CONNECTIONS`
 
-The default value for the ``overwrite`` key in the :setting:`FEEDS` for this
-storage backend is: ``True``.
+Supported :ref:`modes <feed-mode>`: ``"create"`` and ``"overwrite"``. If
+:setting:`FEED_MODE` is ``None``, ``"overwrite"`` is used.
 
-.. caution:: The value ``True`` in ``overwrite`` will cause you to lose the
-     previous version of your data.
+``"create"`` mode `does not support files larger than 5 GB
+<https://docs.aws.amazon.com/AmazonS3/latest/userguide/upload-objects.html>`__.
 
 This storage backend uses :ref:`delayed file delivery <delayed-file-delivery>`.
 
@@ -244,24 +283,26 @@ The feeds are stored on `Google Cloud Storage`_.
 
     -   ``gs://mybucket/path/to/export.csv``
 
--   Required external libraries: `google-cloud-storage`_.
+-   Required extras: :ref:`gcs <extras>`
 
-For more information about authentication, please refer to `Google Cloud documentation <https://cloud.google.com/docs/authentication>`_.
+For more information about authentication, please refer to `Google Cloud documentation <https://docs.cloud.google.com/docs/authentication>`_.
 
 You can set a *Project ID* and *Access Control List (ACL)* through the following settings:
 
 -   :setting:`FEED_STORAGE_GCS_ACL`
 -   :setting:`GCS_PROJECT_ID`
 
-The default value for the ``overwrite`` key in the :setting:`FEEDS` for this
-storage backend is: ``True``.
+Supported :ref:`modes <feed-mode>`: ``"append"``, ``"create"`` and
+``"overwrite"``. If :setting:`FEED_MODE` is ``None``, ``"overwrite"`` is used.
 
-.. caution:: The value ``True`` in ``overwrite`` will cause you to lose the
-     previous version of your data.
+Appending turns the feed into a `composite object`_, which has a CRC32C
+checksum but no MD5 hash.
+
+.. versionadded:: 2.20.0
+   Appending support.
 
 This storage backend uses :ref:`delayed file delivery <delayed-file-delivery>`.
 
-.. _google-cloud-storage: https://cloud.google.com/storage/docs/reference/libraries#client-libraries-install-python
 
 
 .. _topics-feed-storage-stdout:
@@ -274,6 +315,8 @@ The feeds are written to the standard output of the Scrapy process.
 -   URI scheme: ``stdout``
 -   Example URI: ``stdout:``
 -   Required external libraries: none
+
+The :ref:`mode <feed-mode>` is ignored by this storage backend.
 
 
 .. _delayed-file-delivery:
@@ -294,6 +337,50 @@ backends, use :setting:`FEED_EXPORT_BATCH_ITEM_COUNT` to split the output items
 in multiple files, with the specified maximum item count per file. That way, as
 soon as a file reaches the maximum item count, that file is delivered to the
 feed URI, allowing item delivery to start way before the end of the crawl.
+
+
+.. _topics-feed-storage-custom:
+
+Custom storage backends
+-----------------------
+
+To write your own storage backend, define a class that follows
+:class:`~scrapy.extensions.feedexport.FeedStorageProtocol` and assign it to a
+URI scheme through the :setting:`FEED_STORAGES` setting.
+
+.. autoclass:: scrapy.extensions.feedexport.FeedStorageProtocol(uri, *, feed_options=None)
+   :members:
+
+   .. attribute:: supported_modes
+      :type: frozenset[str]
+
+      Optional set of supported values of the ``mode`` :ref:`feed option
+      <feed-options>`, e.g. ``frozenset({"create", "overwrite"})``.
+
+      .. versionadded:: 2.20.0
+
+      Setting ``mode`` to an unsupported value raises an exception, which
+      prevents the crawl from running. A storage class that does not define
+      this attribute is assumed to predate the ``mode`` feed option, and
+      setting that option on a feed that uses it logs a warning about the
+      option being possibly ignored.
+
+      A storage class that declares support for ``"create"`` must enforce it
+      when writing the feed, ideally atomically, raising
+      :exc:`FileExistsError` if the target exists. Scrapy then handles that
+      file as described in :setting:`FEED_MODE`.
+
+If your storage backend blocks, subclass
+:class:`~scrapy.extensions.feedexport.BlockingFeedStorage` instead: it writes
+items into a temporary local file (see :ref:`delayed file delivery
+<delayed-file-delivery>`) and calls your ``_store_in_thread()`` method in a
+separate thread once the crawl is done, keeping the reactor free.
+
+.. autoclass:: scrapy.extensions.feedexport.BlockingFeedStorage
+   :members: _store_in_thread
+
+A storage backend receives a file. To send items to a service as they are
+scraped, write an :ref:`item pipeline <topics-item-pipeline>` instead.
 
 
 .. _item-filter:
@@ -333,6 +420,35 @@ ItemFilter
 
 .. autoclass:: scrapy.extensions.feedexport.ItemFilter
    :members:
+
+
+.. _item-processor:
+
+Item processing
+===============
+
+.. versionadded:: 2.20.0
+
+The ``item_processor`` :ref:`feed option <feed-options>` takes a callable, or
+its import path, that receives an accepted item and returns an iterable of the
+items to export in its place:
+
+.. code-block:: python
+
+    def split_variants(item):
+        for variant in item["variants"]:
+            yield {**item, "variants": None, **variant}
+
+Returning an empty iterable drops the item from that feed, and returning more
+than one item writes one entry per returned item.
+
+Item processors run after :ref:`item filtering <item-filter>`, and only affect
+the feed that declares them. Items are exported as returned, so the
+:signal:`item_scraped` signal, :ref:`item pipelines <topics-item-pipeline>` and
+the ``item_scraped_count`` stat still see the item as scraped; use item
+processors for output formatting, and item pipelines for anything that should
+apply to the item itself. The number of exported entries is reported per
+storage class, as the ``feedexport/item_count/<storage class>`` stat.
 
 
 .. _post-processing:
@@ -403,6 +519,7 @@ These are the settings used for configuring the feed exports:
 
 -   :setting:`FEEDS` (mandatory)
 -   :setting:`FEED_EXPORT_ENCODING`
+-   :setting:`FEED_MODE`
 -   :setting:`FEED_STORE_EMPTY`
 -   :setting:`FEED_EXPORT_FIELDS`
 -   :setting:`FEED_EXPORT_INDENT`
@@ -411,8 +528,7 @@ These are the settings used for configuring the feed exports:
 -   :setting:`FEED_STORAGE_S3_ACL`
 -   :setting:`FEED_EXPORTERS`
 -   :setting:`FEED_EXPORT_BATCH_ITEM_COUNT`
-
-.. currentmodule:: scrapy.extensions.feedexport
+-   :setting:`UPLOAD_TIMEOUT`
 
 .. setting:: FEEDS
 
@@ -429,33 +545,37 @@ This setting is required for enabling the feed export feature.
 
 See :ref:`topics-feed-storage-backends` for supported URI schemes.
 
-For instance::
+For instance:
+
+.. skip: next
+
+.. code-block:: python
 
     {
-        'items.json': {
-            'format': 'json',
-            'encoding': 'utf8',
-            'store_empty': False,
-            'item_classes': [MyItemClass1, 'myproject.items.MyItemClass2'],
-            'fields': None,
-            'indent': 4,
-            'item_export_kwargs': {
-               'export_empty_fields': True,
+        "items.json": {
+            "format": "json",
+            "encoding": "utf8",
+            "store_empty": False,
+            "item_classes": [MyItemClass1, "myproject.items.MyItemClass2"],
+            "fields": None,
+            "indent": 4,
+            "item_export_kwargs": {
+                "export_empty_fields": True,
             },
         },
-        '/home/user/documents/items.xml': {
-            'format': 'xml',
-            'fields': ['name', 'price'],
-            'item_filter': MyCustomFilter1,
-            'encoding': 'latin1',
-            'indent': 8,
+        "/home/user/documents/items.xml": {
+            "format": "xml",
+            "fields": ["name", "price"],
+            "item_filter": MyCustomFilter1,
+            "encoding": "latin1",
+            "indent": 8,
         },
-        pathlib.Path('items.csv.gz'): {
-            'format': 'csv',
-            'fields': ['price', 'name'],
-            'item_filter': 'myproject.filters.MyCustomFilter2',
-            'postprocessing': [MyPlugin1, 'scrapy.extensions.postprocessing.GzipPlugin'],
-            'gzip_compresslevel': 5,
+        pathlib.Path("items.csv.gz"): {
+            "format": "csv",
+            "fields": ["price", "name"],
+            "item_filter": "myproject.filters.MyCustomFilter2",
+            "postprocessing": [MyPlugin1, "scrapy.extensions.postprocessing.GzipPlugin"],
+            "gzip_compresslevel": 5,
         },
     }
 
@@ -466,7 +586,9 @@ as a fallback value if that key is not provided for a specific feed definition:
 
 -   ``format``: the :ref:`serialization format <topics-feed-format>`.
 
-    This setting is mandatory, there is no fallback value.
+    If not set, it is inferred from the file extension of the feed URI, e.g.
+    ``json`` for a URI ending in :file:`.json`. It is mandatory if it cannot
+    be inferred this way.
 
 -   ``batch_item_count``: falls back to
     :setting:`FEED_EXPORT_BATCH_ITEM_COUNT`.
@@ -483,28 +605,20 @@ as a fallback value if that key is not provided for a specific feed definition:
 
     :class:`~scrapy.extensions.feedexport.ItemFilter` is used be default.
 
+-   ``item_processor``: an :ref:`item processor <item-processor>` to reshape
+    items before they are exported.
+
+    .. versionadded:: 2.20.0
+
+    If undefined, items are exported as scraped.
+
 -   ``indent``: falls back to :setting:`FEED_EXPORT_INDENT`.
 
 -   ``item_export_kwargs``: :class:`dict` with keyword arguments for the corresponding :ref:`item exporter class <topics-exporters>`.
 
--   ``overwrite``: whether to overwrite the file if it already exists
-    (``True``) or append to its content (``False``).
+-   ``mode``: falls back to :setting:`FEED_MODE`.
 
-    The default value depends on the :ref:`storage backend
-    <topics-feed-storage-backends>`:
-
-    -   :ref:`topics-feed-storage-fs`: ``False``
-
-    -   :ref:`topics-feed-storage-ftp`: ``True``
-
-        .. note:: Some FTP servers may not support appending to files (the
-                  ``APPE`` FTP command).
-
-    -   :ref:`topics-feed-storage-s3`: ``True`` (appending is not supported)
-
-    -   :ref:`topics-feed-storage-gcs`: ``True`` (appending is not supported)
-
-    -   :ref:`topics-feed-storage-stdout`: ``False`` (overwriting is not supported)
+    .. versionadded:: 2.20.0
 
 -   ``store_empty``: falls back to :setting:`FEED_STORE_EMPTY`.
 
@@ -527,10 +641,6 @@ If set to ``None``, it uses UTF-8 for everything except JSON output, which uses
 safe numeric encoding (``\uXXXX`` sequences) for historic reasons.
 
 Use ``"utf-8"`` if you want UTF-8 for JSON too.
-
-.. versionchanged:: 2.8
-   The :command:`startproject` command now sets this setting to
-   ``"utf-8"`` in the generated ``settings.py`` file.
 
 .. setting:: FEED_EXPORT_FIELDS
 
@@ -559,6 +669,44 @@ Currently implemented only by :class:`~scrapy.exporters.JsonItemExporter`
 and :class:`~scrapy.exporters.XmlItemExporter`, i.e. when you are exporting
 to ``.json`` or ``.xml``.
 
+.. _feed-mode:
+.. setting:: FEED_MODE
+
+FEED_MODE
+---------
+
+.. versionadded:: 2.20.0
+
+Default: ``"create"`` (:ref:`fallback <default-settings>`: ``None``)
+
+What to do when the target of a feed already exists.
+
+Supported values, which match the corresponding :func:`open` modes:
+
+-   ``"append"`` (``a``): append to the existing target.
+
+-   ``"create"`` (``x``): do not write, keeping the existing target untouched.
+
+-   ``"overwrite"`` (``w``): replace the existing target.
+
+Can be overridden with the ``mode`` :ref:`feed option <feed-options>`.
+
+Not every :ref:`storage backend <topics-feed-storage-backends>` supports every
+mode; see the documentation of your storage backend.
+
+If ``None``, the mode depends on the backend being used, e.g. appending for the
+:ref:`local filesystem <topics-feed-storage-fs>` and overwriting for :ref:`S3
+<topics-feed-storage-s3>`.
+
+When the mode of a feed is ``"create"`` and its target already exists, Scrapy
+logs an error, increases the ``feedexport/conflicts/<storage class name>``
+:ref:`stat <topics-stats>`, and does not write that file, i.e. the items that it
+would have contained are lost.
+
+.. note:: When resuming a crawl (see :setting:`JOBDIR`), the feed of the
+    previous run already exists, so a feed that must survive a resumed crawl
+    needs the ``"append"`` mode.
+
 .. setting:: FEED_STORE_EMPTY
 
 FEED_STORE_EMPTY
@@ -568,8 +716,8 @@ Default: ``True``
 
 Whether to export empty feeds (i.e. feeds with no items).
 If ``False``, and there are no items to export, no new files are created and
-existing files are not modified, even if the :ref:`overwrite feed option
-<feed-options>` is enabled.
+existing files are not modified, even if the ``mode`` :ref:`feed option
+<feed-options>` is ``"overwrite"``.
 
 .. setting:: FEED_STORAGES
 
@@ -619,13 +767,16 @@ Default:
         "file": "scrapy.extensions.feedexport.FileFeedStorage",
         "stdout": "scrapy.extensions.feedexport.StdoutFeedStorage",
         "s3": "scrapy.extensions.feedexport.S3FeedStorage",
+        "gs": "scrapy.extensions.feedexport.GCSFeedStorage",
         "ftp": "scrapy.extensions.feedexport.FTPFeedStorage",
+        "ftps": "scrapy.extensions.feedexport.FTPFeedStorage",
     }
 
-A dict containing the built-in feed storage backends supported by Scrapy. You
-can disable any of these backends by assigning ``None`` to their URI scheme in
-:setting:`FEED_STORAGES`. E.g., to disable the built-in FTP storage backend
-(without replacement), place this in your ``settings.py``:
+A dict containing the built-in feed storage backends supported by Scrapy, see
+:ref:`feed-storage-classes`. You can disable any of these backends by assigning
+``None`` to their URI scheme in :setting:`FEED_STORAGES`. E.g., to disable the
+built-in FTP storage backend (without replacement), place this in your
+``settings.py``:
 
 .. code-block:: python
 
@@ -734,7 +885,7 @@ feed URI.
 
 The function signature should be as follows:
 
-.. function:: uri_params(params, spider)
+.. function:: scrapy.extensions.feedexport.uri_params(params, spider)
 
    Return a :class:`dict` of key-value pairs to apply to the feed URI using
    :ref:`printf-style string formatting <python:old-string-formatting>`.
@@ -760,8 +911,8 @@ The function signature should be as follows:
    :param spider: source spider of the feed items
    :type spider: scrapy.Spider
 
-   .. caution:: The function should return a new dictionary, modifying
-                the received ``params`` in-place is deprecated.
+   .. caution:: The function must return a new dictionary instead of modifying
+                the received ``params`` in-place.
 
 For example, to include the :attr:`name <scrapy.Spider.name>` of the
 source spider in the feed URI:
@@ -786,8 +937,31 @@ source spider in the feed URI:
         scrapy crawl <spider_name> -o "%(spider_name)s.jsonl"
 
 
+.. _feed-storage-classes:
+
+Storage backend classes
+=======================
+
+These are the classes that :setting:`FEED_STORAGES_BASE` assigns to the
+built-in URI schemes.
+
+.. currentmodule:: scrapy.extensions.feedexport
+
+.. autoclass:: FileFeedStorage
+
+.. autoclass:: FTPFeedStorage
+
+.. autoclass:: GCSFeedStorage
+
+.. autoclass:: S3FeedStorage
+
+.. autoclass:: StdoutFeedStorage
+
+.. currentmodule:: None
+
+
 .. _URIs: https://en.wikipedia.org/wiki/Uniform_Resource_Identifier
 .. _Amazon S3: https://aws.amazon.com/s3/
-.. _boto3: https://github.com/boto/boto3
 .. _Canned ACL: https://docs.aws.amazon.com/AmazonS3/latest/userguide/acl-overview.html#canned-acl
+.. _composite object: https://docs.cloud.google.com/storage/docs/composite-objects
 .. _Google Cloud Storage: https://cloud.google.com/storage/

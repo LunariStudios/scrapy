@@ -7,103 +7,88 @@ from __future__ import annotations
 
 import re
 import warnings
-from importlib import import_module
 from typing import TYPE_CHECKING, TypeAlias
-from urllib.parse import ParseResult, urldefrag, urlparse, urlunparse
-from warnings import warn
+from urllib.parse import ParseResult, urljoin, urlunparse
 
-from w3lib.url import __all__ as _public_w3lib_objects
-from w3lib.url import add_or_replace_parameter as _add_or_replace_parameter
-from w3lib.url import any_to_uri as _any_to_uri
-from w3lib.url import parse_url as _parse_url
+import w3lib.url
+from w3lib.url import any_to_uri, parse_url, safe_url_string
 
 from scrapy.exceptions import ScrapyDeprecationWarning
-
-
-def __getattr__(name: str):
-    if name in ("_unquotepath", "_safe_chars", "parse_url", *_public_w3lib_objects):
-        obj_type = "attribute" if name == "_safe_chars" else "function"
-        warnings.warn(
-            f"The scrapy.utils.url.{name} {obj_type} is deprecated, use w3lib.url.{name} instead.",
-            ScrapyDeprecationWarning,
-        )
-        return getattr(import_module("w3lib.url"), name)
-
-    raise AttributeError
-
+from scrapy.utils.httpobj import urlparse_cached
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
     from scrapy import Spider
+    from scrapy.http import Request, Response
 
 UrlT: TypeAlias = str | bytes | ParseResult
 
 
-def url_is_from_any_domain(url: UrlT, domains: Iterable[str]) -> bool:
+def _parse_url(url: UrlT | Request | Response) -> ParseResult:
+    if isinstance(url, (bytes, ParseResult)):
+        return parse_url(url)
+    return urlparse_cached(url)
+
+
+def url_is_from_any_domain(
+    url: UrlT | Request | Response, domains: Iterable[str]
+) -> bool:
     """Return True if the url belongs to any of the given domains"""
     host = _parse_url(url).netloc.lower()
     if not host:
         return False
-    domains = [d.lower() for d in domains]
-    return any((host == d) or (host.endswith(f".{d}")) for d in domains)
+    return any((host == d) or (host.endswith(f".{d}")) for d in map(str.lower, domains))
 
 
-def url_is_from_spider(url: UrlT, spider: type[Spider]) -> bool:
+def _spider_domains(spider: type[Spider]) -> Iterable[str]:
+    yield spider.name
+    allowed_domains = getattr(spider, "allowed_domains", None)
+    if isinstance(allowed_domains, property):
+        warnings.warn(
+            f"{spider.__name__}.allowed_domains is a property. Properties "
+            "cannot be evaluated on a spider class, only on a spider "
+            "instance, so it will be ignored here. This affects matching "
+            "URLs to spiders, e.g. in the shell, fetch and parse commands. "
+            "Define allowed_domains as a plain class attribute instead.",
+            stacklevel=2,
+            category=UserWarning,
+        )
+        return
+    if allowed_domains:
+        yield from allowed_domains
+
+
+def url_is_from_spider(url: UrlT | Request | Response, spider: type[Spider]) -> bool:
     """Return True if the url belongs to the given spider"""
-    return url_is_from_any_domain(
-        url, [spider.name, *getattr(spider, "allowed_domains", [])]
-    )
+    return url_is_from_any_domain(url, _spider_domains(spider))
 
 
-def url_has_any_extension(url: UrlT, extensions: Iterable[str]) -> bool:
+def url_has_any_extension(
+    url: UrlT | Request | Response, extensions: Iterable[str]
+) -> bool:
     """Return True if the url ends with one of the extensions provided"""
     lowercase_path = _parse_url(url).path.lower()
     return any(lowercase_path.endswith(ext) for ext in extensions)
 
 
-def escape_ajax(url: str) -> str:
-    """
-    Return the crawlable url
-
-    >>> escape_ajax("www.example.com/ajax.html#!key=value")
-    'www.example.com/ajax.html?_escaped_fragment_=key%3Dvalue'
-    >>> escape_ajax("www.example.com/ajax.html?k1=v1&k2=v2#!key=value")
-    'www.example.com/ajax.html?k1=v1&k2=v2&_escaped_fragment_=key%3Dvalue'
-    >>> escape_ajax("www.example.com/ajax.html?#!key=value")
-    'www.example.com/ajax.html?_escaped_fragment_=key%3Dvalue'
-    >>> escape_ajax("www.example.com/ajax.html#!")
-    'www.example.com/ajax.html?_escaped_fragment_='
-
-    URLs that are not "AJAX crawlable" (according to Google) returned as-is:
-
-    >>> escape_ajax("www.example.com/ajax.html#key=value")
-    'www.example.com/ajax.html#key=value'
-    >>> escape_ajax("www.example.com/ajax.html#")
-    'www.example.com/ajax.html#'
-    >>> escape_ajax("www.example.com/ajax.html")
-    'www.example.com/ajax.html'
-    """
-    warn(
-        "escape_ajax() is deprecated and will be removed in a future Scrapy version.",
-        ScrapyDeprecationWarning,
-        stacklevel=2,
-    )
-    defrag, frag = urldefrag(url)
-    if not frag.startswith("!"):
-        return url
-    return _add_or_replace_parameter(defrag, "_escaped_fragment_", frag[1:])
+def _add_http_if_no_scheme(url: str) -> str:
+    if not re.match(r"^\w+://", url, flags=re.IGNORECASE):
+        scheme = "http:" if urlparse_cached(url).netloc else "http://"
+        url = scheme + url
+    return url
 
 
 def add_http_if_no_scheme(url: str) -> str:
     """Add http as the default scheme if it is missing from the url."""
-    match = re.match(r"^\w+://", url, flags=re.IGNORECASE)
-    if not match:
-        parts = urlparse(url)
-        scheme = "http:" if parts.netloc else "http://"
-        url = scheme + url
-
-    return url
+    if hasattr(w3lib.url, "add_http_if_no_scheme"):
+        warnings.warn(
+            "scrapy.utils.url.add_http_if_no_scheme() is deprecated, use "
+            "w3lib.url.add_http_if_no_scheme() instead.",
+            ScrapyDeprecationWarning,
+            stacklevel=2,
+        )
+    return _add_http_if_no_scheme(url)
 
 
 def _is_posix_path(string: str) -> bool:
@@ -152,8 +137,8 @@ def guess_scheme(url: str) -> str:
     """Add an URL scheme if missing: file:// for filepath-like input or
     http:// otherwise."""
     if _is_filesystem_path(url):
-        return _any_to_uri(url)
-    return add_http_if_no_scheme(url)
+        return any_to_uri(url)
+    return _add_http_if_no_scheme(url)
 
 
 def strip_url(
@@ -168,12 +153,12 @@ def strip_url(
     - ``strip_credentials`` removes "user:password@"
     - ``strip_default_port`` removes ":80" (resp. ":443", ":21")
       from http:// (resp. https://, ftp://) URLs
-    - ``origin_only`` replaces path component with "/", also dropping
-      query and fragment components ; it also strips credentials
+    - ``origin_only`` replaces the  path component with "/", also dropping
+      the query component; it also strips credentials
     - ``strip_fragment`` drops any #fragment component
     """
 
-    parsed_url = urlparse(url)
+    parsed_url = urlparse_cached(url)
     netloc = parsed_url.netloc
     if (strip_credentials or origin_only) and (
         parsed_url.username or parsed_url.password
@@ -184,13 +169,14 @@ def strip_url(
         strip_default_port
         and parsed_url.port
         and (parsed_url.scheme, parsed_url.port)
-        in (
+        in {
             ("http", 80),
             ("https", 443),
             ("ftp", 21),
-        )
+        }
     ):
-        netloc = netloc.replace(f":{parsed_url.port}", "")
+        port_suffix = f":{parsed_url.port}"
+        netloc = netloc.removesuffix(port_suffix)
 
     return urlunparse(
         (
@@ -202,3 +188,19 @@ def strip_url(
             "" if strip_fragment else parsed_url.fragment,
         )
     )
+
+
+def _redirect_url(url: str, location: bytes) -> str:
+    """Return the absolute URL that the *location* value of the ``Location``
+    header of a response to a request to *url* points to."""
+    target = safe_url_string(location)
+    parsed_url = urlparse_cached(url)
+    if location.startswith(b"//"):
+        # safe_url_string() may drop leading slashes of a scheme-relative URL,
+        # so build the absolute URL without relying on urljoin().
+        target = f"{parsed_url.scheme}://{target.lstrip('/')}"
+    redirect_url = urljoin(url, target)
+    # A percent-encoded number sign is URI data, not a fragment delimiter.
+    if b"#" not in location and parsed_url.fragment:
+        redirect_url = urljoin(redirect_url, f"#{parsed_url.fragment}")
+    return redirect_url

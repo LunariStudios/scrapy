@@ -3,63 +3,55 @@ from __future__ import annotations
 import warnings
 from itertools import chain
 from logging import getLogger
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Self
 
 from scrapy import Request, Spider, signals
-from scrapy.exceptions import IgnoreRequest, NotConfigured
-from scrapy.http import Response, TextResponse
+from scrapy.exceptions import (
+    DecompressionError,
+    IgnoreRequest,
+    NotConfigured,
+    ScrapyDeprecationWarning,
+)
+from scrapy.http import BodyFileResponse, Response, TextResponse
 from scrapy.responsetypes import responsetypes
 from scrapy.utils._compression import (
+    _DECOMPRESSION_ERRORS,
     _DecompressionMaxSizeExceeded,
     _inflate,
     _unbrotli,
     _unzstd,
+    gunzip,
 )
+from scrapy.utils._download_handlers import get_warnsize
+from scrapy.utils.asyncio import run_in_thread
 from scrapy.utils.decorators import _warn_spider_arg
 from scrapy.utils.deprecate import warn_on_deprecated_spider_attribute
-from scrapy.utils.gz import gunzip
 
 if TYPE_CHECKING:
-    # typing.Self requires Python 3.11
-    from typing_extensions import Self
-
     from scrapy.crawler import Crawler
     from scrapy.statscollectors import StatsCollector
 
 
 logger = getLogger(__name__)
 
-ACCEPTED_ENCODINGS: list[bytes] = [b"gzip", b"deflate"]
+ACCEPTED_ENCODINGS: list[bytes] = [b"gzip", b"deflate", b"br", b"zstd"]
 
-try:
-    try:
-        import brotli
-    except ImportError:
-        import brotlicffi as brotli
-except ImportError:
-    pass
-else:
-    try:
-        brotli.Decompressor.can_accept_more_data
-    except AttributeError:  # pragma: no cover
-        warnings.warn(
-            "You have brotli installed. But 'br' encoding support now requires "
-            "brotli's or brotlicffi's version >= 1.2.0. Please upgrade "
-            "brotli/brotlicffi to make Scrapy decode 'br' encoded responses.",
-        )
-    else:
-        ACCEPTED_ENCODINGS.append(b"br")
+# Dispatching to a thread costs a few hundred microseconds. That is
+# negligible next to network latency, but wasted when there is no other
+# in-flight request for the reactor to get back to; above this compressed
+# size, decoding concurrently with other requests outweighs that cost.
+# Tuned by tests/benchmarks/test_httpcompression.py.
+_THREAD_DECODE_MIN_SIZE = 8192
 
-try:
-    import zstandard  # noqa: F401
-except ImportError:
-    pass
-else:
-    ACCEPTED_ENCODINGS.append(b"zstd")
+
+class _MaxEncodingCountExceeded(ValueError):
+    def __init__(self, count: int, max_count: int) -> None:
+        self.count = count
+        self.max_count = max_count
 
 
 class HttpCompressionMiddleware:
-    """This middleware allows compressed (gzip, deflate) traffic to be
+    """This middleware allows compressed (gzip, deflate etc.) traffic to be
     sent/received from websites"""
 
     def __init__(
@@ -69,13 +61,21 @@ class HttpCompressionMiddleware:
         crawler: Crawler | None = None,
     ):
         if not crawler:
+            warnings.warn(
+                "Instantiating HttpCompressionMiddleware without a 'crawler' "
+                "argument is deprecated.",
+                category=ScrapyDeprecationWarning,
+                stacklevel=2,
+            )
             self.stats = stats
             self._max_size = 1073741824
             self._warn_size = 33554432
+            self._max_encodings = 1
             return
         self.stats = crawler.stats
         self._max_size = crawler.settings.getint("DOWNLOAD_MAXSIZE")
         self._warn_size = crawler.settings.getint("DOWNLOAD_WARNSIZE")
+        self._max_encodings = crawler.settings.getint("COMPRESSION_MAX_ENCODINGS")
         crawler.signals.connect(self.open_spider, signals.spider_opened)
 
     @classmethod
@@ -98,66 +98,87 @@ class HttpCompressionMiddleware:
     def process_request(
         self, request: Request, spider: Spider | None = None
     ) -> Request | Response | None:
+        if request.meta.get("body_file"):
+            # Their body is written to a file, never decompressed.
+            return None
         request.headers.setdefault("Accept-Encoding", b", ".join(ACCEPTED_ENCODINGS))
         return None
 
     @_warn_spider_arg
-    def process_response(
+    async def process_response(
         self, request: Request, response: Response, spider: Spider | None = None
     ) -> Request | Response:
-        if request.method == "HEAD":
+        if request.method == "HEAD" or isinstance(response, BodyFileResponse):
             return response
-        if isinstance(response, Response):
-            content_encoding = response.headers.getlist("Content-Encoding")
-            if content_encoding:
-                max_size = request.meta.get("download_maxsize", self._max_size)
-                warn_size = request.meta.get("download_warnsize", self._warn_size)
-                try:
-                    decoded_body, content_encoding = self._handle_encoding(
-                        response.body, content_encoding, max_size
-                    )
-                except _DecompressionMaxSizeExceeded as e:
-                    raise IgnoreRequest(
-                        f"Ignored response {response} because its body "
-                        f"({len(response.body)} B compressed, "
-                        f"{e.decompressed_size} B decompressed so far) exceeded "
-                        f"DOWNLOAD_MAXSIZE ({max_size} B) during decompression."
-                    ) from e
-                if len(response.body) < warn_size <= len(decoded_body):
-                    logger.warning(
-                        f"{response} body size after decompression "
-                        f"({len(decoded_body)} B) is larger than the "
-                        f"download warning size ({warn_size} B)."
-                    )
-                if content_encoding:
-                    self._warn_unknown_encoding(response, content_encoding)
-                response.headers["Content-Encoding"] = content_encoding
-                if self.stats:
-                    self.stats.inc_value(
-                        "httpcompression/response_bytes",
-                        len(decoded_body),
-                    )
-                    self.stats.inc_value("httpcompression/response_count")
-                respcls = responsetypes.from_args(
-                    headers=response.headers, url=response.url, body=decoded_body
+        content_encoding = response.headers.getlist("Content-Encoding")
+        if content_encoding:
+            max_size = request.meta.get("download_maxsize", self._max_size)
+            warn_size = get_warnsize(request.meta, self._warn_size)
+            try:
+                decoded_body, content_encoding = await self._handle_encoding(
+                    response.body, content_encoding, max_size
                 )
-                kwargs: dict[str, Any] = {"body": decoded_body}
-                if issubclass(respcls, TextResponse):
-                    # force recalculating the encoding until we make sure the
-                    # responsetypes guessing is reliable
-                    kwargs["encoding"] = None
-                response = response.replace(cls=respcls, **kwargs)
-                if not content_encoding:
-                    del response.headers["Content-Encoding"]
-
+            except _DecompressionMaxSizeExceeded as e:
+                msg = (
+                    f"Ignored response {response} because its body "
+                    f"({len(response.body)} B compressed, "
+                    f"{e.decompressed_size} B decompressed so far) exceeded "
+                    f"DOWNLOAD_MAXSIZE ({max_size} B) during decompression."
+                )
+                logger.warning(msg)
+                raise IgnoreRequest(msg) from e
+            except _MaxEncodingCountExceeded as e:
+                msg = (
+                    f"Ignored response {response} because its Content-Encoding "
+                    f"header lists {e.count} supported encodings, which exceeds "
+                    f"COMPRESSION_MAX_ENCODINGS ({e.max_count})."
+                )
+                logger.warning(msg)
+                raise IgnoreRequest(msg) from e
+            except _DECOMPRESSION_ERRORS as e:
+                encodings = b", ".join(content_encoding).decode()
+                raise DecompressionError(
+                    f"Could not decompress {response} ({encodings}): {e}"
+                ) from e
+            if len(response.body) < warn_size <= len(decoded_body):
+                logger.warning(
+                    f"{response} body size after decompression "
+                    f"({len(decoded_body)} B) is larger than the "
+                    f"download warning size ({warn_size} B)."
+                )
+            if content_encoding:
+                self._warn_unknown_encoding(response, content_encoding)
+            response.headers["Content-Encoding"] = content_encoding
+            if self.stats:
+                self.stats.inc_value(
+                    "httpcompression/response_bytes",
+                    len(decoded_body),
+                )
+                self.stats.inc_value("httpcompression/response_count")
+            respcls = responsetypes.from_args(
+                headers=response.headers, url=response.url, body=decoded_body
+            )
+            kwargs: dict[str, Any] = {"body": decoded_body}
+            if issubclass(respcls, TextResponse):
+                # force recalculating the encoding until we make sure the
+                # responsetypes guessing is reliable
+                kwargs["encoding"] = None
+            response = response.replace(cls=respcls, **kwargs)
+            if not content_encoding:
+                del response.headers["Content-Encoding"]
         return response
 
-    def _handle_encoding(
+    async def _handle_encoding(
         self, body: bytes, content_encoding: list[bytes], max_size: int
     ) -> tuple[bytes, list[bytes]]:
         to_decode, to_keep = self._split_encodings(content_encoding)
+        if len(to_decode) > self._max_encodings:
+            raise _MaxEncodingCountExceeded(len(to_decode), self._max_encodings)
         for encoding in to_decode:
-            body = self._decode(body, encoding, max_size)
+            if len(body) >= _THREAD_DECODE_MIN_SIZE:
+                body = await run_in_thread(self._decode, body, encoding, max_size)
+            else:
+                body = self._decode(body, encoding, max_size)
         return body, to_keep
 
     @staticmethod
@@ -197,12 +218,7 @@ class HttpCompressionMiddleware:
         self, response: Response, encodings: list[bytes]
     ) -> None:
         encodings_str = b",".join(encodings).decode()
-        msg = (
+        logger.warning(
             f"{self.__class__.__name__} cannot decode the response for {response.url} "
             f"from unsupported encoding(s) '{encodings_str}'."
         )
-        if b"br" in encodings:
-            msg += " You need to install brotli or brotlicffi >= 1.2.0 to decode 'br'."
-        if b"zstd" in encodings:
-            msg += " You need to install zstandard to decode 'zstd'."
-        logger.warning(msg)

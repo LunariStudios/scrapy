@@ -59,6 +59,20 @@ def collect_scrapy_settings_refs(app: Sphinx, doctree: document) -> None:
         )
 
 
+def purge_scrapy_settings(app: Sphinx, env: Any, docname: str) -> None:
+    env.scrapy_all_settings = [
+        d for d in getattr(env, "scrapy_all_settings", []) if d["docname"] != docname
+    ]
+
+
+def merge_scrapy_settings(
+    app: Sphinx, env: Any, docnames: set[str], other: Any
+) -> None:
+    env.scrapy_all_settings = getattr(env, "scrapy_all_settings", []) + [
+        d for d in getattr(other, "scrapy_all_settings", []) if d["docname"] in docnames
+    ]
+
+
 def make_setting_element(
     setting_data: SettingData, app: Sphinx, fromdocname: str
 ) -> Any:
@@ -77,6 +91,14 @@ def make_setting_element(
     return item
 
 
+def _iter_sorted_settings(env: Any, fromdocname: str) -> list[SettingData]:
+    return [
+        d
+        for d in sorted(env.scrapy_all_settings, key=itemgetter("setting_name"))  # type: ignore[attr-defined]
+        if fromdocname != d["docname"]
+    ]
+
+
 def replace_settingslist_nodes(
     app: Sphinx, doctree: document, fromdocname: str
 ) -> None:
@@ -87,8 +109,7 @@ def replace_settingslist_nodes(
         settings_list.extend(
             [
                 make_setting_element(d, app, fromdocname)
-                for d in sorted(env.scrapy_all_settings, key=itemgetter("setting_name"))  # type: ignore[attr-defined]
-                if fromdocname != d["docname"]
+                for d in _iter_sorted_settings(env, fromdocname)
             ]
         )
         node.replace_self(settings_list)
@@ -99,14 +120,6 @@ def source_role(
 ) -> tuple[list[Any], list[Any]]:
     ref = "https://github.com/scrapy/scrapy/blob/master/" + text
     node = nodes.reference(rawtext, text, refuri=ref, **options)
-    return [node], []
-
-
-def issue_role(
-    name, rawtext, text: str, lineno, inliner, options=None, content=None
-) -> tuple[list[Any], list[Any]]:
-    ref = "https://github.com/scrapy/scrapy/issues/" + text
-    node = nodes.reference(rawtext, "issue " + text, refuri=ref)
     return [node], []
 
 
@@ -126,34 +139,16 @@ def rev_role(
     return [node], []
 
 
-def setup(app: Sphinx) -> None:
-    app.add_crossref_type(
-        directivename="setting",
-        rolename="setting",
-        indextemplate="pair: %s; setting",
-    )
-    app.add_crossref_type(
-        directivename="signal",
-        rolename="signal",
-        indextemplate="pair: %s; signal",
-    )
-    app.add_crossref_type(
-        directivename="command",
-        rolename="command",
-        indextemplate="pair: %s; command",
-    )
-    app.add_crossref_type(
-        directivename="reqmeta",
-        rolename="reqmeta",
-        indextemplate="pair: %s; reqmeta",
-    )
+def setup(app: Sphinx) -> dict[str, Any]:
     app.add_role("source", source_role)
     app.add_role("commit", commit_role)
-    app.add_role("issue", issue_role)
     app.add_role("rev", rev_role)
 
     app.add_node(SettingslistNode)
     app.add_directive("settingslist", SettingsListDirective)
 
     app.connect("doctree-read", collect_scrapy_settings_refs)
+    app.connect("env-purge-doc", purge_scrapy_settings)
+    app.connect("env-merge-info", merge_scrapy_settings)
     app.connect("doctree-resolved", replace_settingslist_nodes)
+    return {"parallel_read_safe": True}

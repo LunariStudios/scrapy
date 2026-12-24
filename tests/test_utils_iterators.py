@@ -1,28 +1,13 @@
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any
-
 import pytest
 
-from scrapy.exceptions import ScrapyDeprecationWarning
 from scrapy.http import Response, TextResponse, XmlResponse
-from scrapy.utils.iterators import _body_or_str, csviter, xmliter, xmliter_lxml
+from scrapy.utils.iterators import _body_or_str, csviter, xmliter_lxml
 from tests import get_testdata
 
-if TYPE_CHECKING:
-    from collections.abc import Iterator
 
-    from scrapy import Selector
-
-
-class TestXmliterBase(ABC):
-    @abstractmethod
-    def xmliter(
-        self, obj: Response | str | bytes, nodename: str, *args: Any
-    ) -> Iterator[Selector]:
-        raise NotImplementedError
-
+class TestXmliter:
     def test_xmliter(self):
         body = b"""
             <?xml version="1.0" encoding="UTF-8"?>
@@ -46,7 +31,7 @@ class TestXmliterBase(ABC):
                 x.xpath("name/text()").getall(),
                 x.xpath("./type/text()").getall(),
             )
-            for x in self.xmliter(response, "product")
+            for x in xmliter_lxml(response, "product")
         ]
 
         assert attrs == [
@@ -63,7 +48,7 @@ class TestXmliterBase(ABC):
         """
         response = XmlResponse(url="http://example.com", body=body)
         nodenames = [
-            e.xpath("name()").getall() for e in self.xmliter(response, "matchme...")
+            e.xpath("name()").getall() for e in xmliter_lxml(response, "matchme...")
         ]
         assert nodenames == [["matchme..."]]
 
@@ -107,7 +92,7 @@ class TestXmliterBase(ABC):
 
         for r in (
             # with bytes
-            XmlResponse(url="http://example.com", body=body.encode("utf-8")),
+            XmlResponse(url="http://example.com", body=body.encode()),
             # Unicode body needs encoding information
             XmlResponse(url="http://example.com", body=body, encoding="utf-8"),
         ):
@@ -117,7 +102,7 @@ class TestXmliterBase(ABC):
                     x.xpath("./skammstafanir/stuttskammstöfun/text()").getall(),
                     x.xpath("./tímabil/fyrstaþing/text()").getall(),
                 )
-                for x in self.xmliter(r, "þingflokkur")
+                for x in xmliter_lxml(r, "þingflokkur")
             ]
 
             assert attrs == [
@@ -132,7 +117,7 @@ class TestXmliterBase(ABC):
             "<products><product>one</product><product>two</product></products>"
         )
 
-        assert [x.xpath("text()").getall() for x in self.xmliter(body, "product")] == [
+        assert [x.xpath("text()").getall() for x in xmliter_lxml(body, "product")] == [
             ["one"],
             ["two"],
         ]
@@ -157,7 +142,7 @@ class TestXmliterBase(ABC):
             </rss>
         """
         response = XmlResponse(url="http://mydummycompany.com", body=body)
-        my_iter = self.xmliter(response, "item")
+        my_iter = xmliter_lxml(response, "item")
         node = next(my_iter)
         node.register_namespace("g", "http://base.google.com/ns/1.0")
         assert node.xpath("title/text()").getall() == ["Item 1"]
@@ -194,7 +179,7 @@ class TestXmliterBase(ABC):
             </rss>
         """
         response = XmlResponse(url="http://mydummycompany.com", body=body)
-        my_iter = self.xmliter(response, "g:image_link")
+        my_iter = xmliter_lxml(response, "g:image_link")
         node = next(my_iter)
         node.register_namespace("g", "http://base.google.com/ns/1.0")
         assert node.xpath("text()").extract() == [
@@ -221,9 +206,34 @@ class TestXmliterBase(ABC):
             </rss>
         """
         response = XmlResponse(url="http://mydummycompany.com", body=body)
-        my_iter = self.xmliter(response, "g:link_image")
+        my_iter = xmliter_lxml(response, "g:link_image")
         with pytest.raises(StopIteration):
             next(my_iter)
+
+    def test_xmliter_namespaced_nodename_other_prefixes(self):
+        body = b"""<?xml version="1.0" encoding="UTF-8"?>
+            <rss version="2.0"
+                 xmlns:a="http://example.com/ns/a"
+                 xmlns:g="http://base.google.com/ns/1.0">
+                <item>
+                    <a:id>A_1</a:id>
+                    <g:id>ITEM_1</g:id>
+                </item>
+            </rss>
+        """
+        response = XmlResponse(url="http://example.com", body=body)
+        node = next(xmliter_lxml(response, "g:id"))
+        assert node.xpath("text()").getall() == ["ITEM_1"]
+
+    def test_xmliter_non_text_response(self):
+        body = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b"<products><product>one</product></products>"
+        )
+        response = Response(url="http://example.com", body=body)
+        assert [
+            node.xpath("text()").get() for node in xmliter_lxml(response, "product")
+        ] == ["one"]
 
     def test_xmliter_exception(self):
         body = (
@@ -231,14 +241,14 @@ class TestXmliterBase(ABC):
             "<products><product>one</product><product>two</product></products>"
         )
 
-        my_iter = self.xmliter(body, "product")
+        my_iter = xmliter_lxml(body, "product")
         next(my_iter)
         next(my_iter)
         with pytest.raises(StopIteration):
             next(my_iter)
 
     def test_xmliter_objtype_exception(self):
-        i = self.xmliter(42, "product")
+        i = xmliter_lxml(42, "product")  # type: ignore[arg-type]
         with pytest.raises(TypeError):
             next(i)
 
@@ -251,37 +261,9 @@ class TestXmliterBase(ABC):
         )
         response = XmlResponse("http://www.example.com", body=body)
         assert (
-            next(self.xmliter(response, "item")).get()
+            next(xmliter_lxml(response, "item")).get()
             == "<item>Some Turkish Characters \xd6\xc7\u015e\u0130\u011e\xdc \xfc\u011f\u0131\u015f\xe7\xf6</item>"
         )
-
-
-@pytest.mark.filterwarnings("ignore::scrapy.exceptions.ScrapyDeprecationWarning")
-class TestXmliter(TestXmliterBase):
-    def xmliter(
-        self, obj: Response | str | bytes, nodename: str, *args: Any
-    ) -> Iterator[Selector]:
-        return xmliter(obj, nodename)
-
-    def test_deprecation(self):
-        body = b"""
-            <?xml version="1.0" encoding="UTF-8"?>
-            <products>
-              <product></product>
-            </products>
-        """
-        with pytest.warns(
-            ScrapyDeprecationWarning,
-            match="xmliter",
-        ):
-            next(self.xmliter(body, "product"))
-
-
-class TestLxmlXmliter(TestXmliterBase):
-    def xmliter(
-        self, obj: Response | str | bytes, nodename: str, *args: Any
-    ) -> Iterator[Selector]:
-        return xmliter_lxml(obj, nodename, *args)
 
     def test_xmliter_iterate_namespace(self):
         body = b"""
@@ -303,10 +285,10 @@ class TestLxmlXmliter(TestXmliterBase):
         """
         response = XmlResponse(url="http://mydummycompany.com", body=body)
 
-        no_namespace_iter = self.xmliter(response, "image_link")
+        no_namespace_iter = xmliter_lxml(response, "image_link")
         assert len(list(no_namespace_iter)) == 0
 
-        namespace_iter = self.xmliter(
+        namespace_iter = xmliter_lxml(
             response, "image_link", "http://base.google.com/ns/1.0"
         )
         node = next(namespace_iter)
@@ -338,24 +320,19 @@ class TestLxmlXmliter(TestXmliterBase):
         </root>
         """
         response = XmlResponse(url="http://mydummycompany.com", body=body)
-        my_iter = self.xmliter(response, "table", "http://www.w3.org/TR/html4/", "h")
+        my_iter = xmliter_lxml(response, "table", "http://www.w3.org/TR/html4/", "h")
 
         node = next(my_iter)
         assert len(node.xpath("h:tr/h:td").getall()) == 2
         assert node.xpath("h:tr/h:td[1]/text()").getall() == ["Apples"]
         assert node.xpath("h:tr/h:td[2]/text()").getall() == ["Bananas"]
 
-        my_iter = self.xmliter(
+        my_iter = xmliter_lxml(
             response, "table", "http://www.w3schools.com/furniture", "f"
         )
 
         node = next(my_iter)
         assert node.xpath("f:name/text()").getall() == ["African Coffee Table"]
-
-    def test_xmliter_objtype_exception(self):
-        i = self.xmliter(42, "product")
-        with pytest.raises(TypeError):
-            next(i)
 
 
 class TestUtilsCsv:
@@ -446,7 +423,7 @@ class TestUtilsCsv:
         headers, body = sample[0].split(b","), b"\n".join(sample[1:])
 
         response = TextResponse(url="http://example.com/", body=body)
-        csv = csviter(response, headers=[h.decode("utf-8") for h in headers])
+        csv = csviter(response, headers=[h.decode() for h in headers])
 
         assert list(csv) == [
             {"id": "1", "name": "alpha", "value": "foobar"},
@@ -468,6 +445,9 @@ class TestUtilsCsv:
             {"id": "3", "name": "multi", "value": "foo\nbar"},
             {"id": "4", "name": "empty", "value": ""},
         ]
+
+    def test_csviter_empty(self):
+        assert not list(csviter(""))
 
     def test_csviter_exception(self):
         body = get_testdata("feeds", "feed-sample3.csv")
@@ -494,10 +474,10 @@ class TestUtilsCsv:
             {"id": "2", "name": "something", "value": "\xf1\xe1\xe9\xf3"},
         ]
 
-        response = TextResponse(url="http://example.com/", body=body2, encoding="cp852")
+        response = TextResponse(url="http://example.com/", body=body2, encoding="cp866")
         csv = csviter(response)
         assert list(csv) == [
-            {"id": "1", "name": "cp852", "value": "test"},
+            {"id": "1", "name": "cp866", "value": "test"},
             {
                 "id": "2",
                 "name": "something",
@@ -508,7 +488,7 @@ class TestUtilsCsv:
 
 class TestBodyOrStr:
     bbody = b"utf8-body"
-    ubody = bbody.decode("utf8")
+    ubody = bbody.decode()
 
     @pytest.mark.parametrize(
         "obj",
@@ -527,7 +507,13 @@ class TestBodyOrStr:
         r3 = _body_or_str(obj, unicode=False)
         self._assert_type_and_value(r3, self.bbody, obj)
         assert type(r1) is type(r2)
-        assert type(r1) is not type(r3)
+        assert type(r1) is not type(r3)  # type: ignore[comparison-overlap]
+
+    def test_body_or_str_unsupported_type(self) -> None:
+        with pytest.raises(
+            TypeError, match="must be Response or str or bytes, not int"
+        ):
+            _body_or_str(42)  # type: ignore[call-overload]
 
     @staticmethod
     def _assert_type_and_value(

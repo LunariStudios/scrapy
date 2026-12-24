@@ -1,13 +1,13 @@
 from __future__ import annotations
 
+import warnings
 from typing import TYPE_CHECKING
 
 from scrapy.core.downloader.handlers.base import BaseDownloadHandler
-from scrapy.core.downloader.handlers.http11 import HTTP11DownloadHandler
-from scrapy.exceptions import NotConfigured
+from scrapy.exceptions import NotConfigured, ScrapyDeprecationWarning
 from scrapy.utils.boto import is_botocore_available
 from scrapy.utils.httpobj import urlparse_cached
-from scrapy.utils.misc import build_from_crawler
+from scrapy.utils.misc import build_from_crawler, load_object
 
 if TYPE_CHECKING:
     from scrapy import Request
@@ -34,18 +34,30 @@ class S3DownloadHandler(BaseDownloadHandler):
 
             SignerCls = botocore.auth.AUTH_TYPE_MAPS["s3"]
             # botocore.auth.BaseSigner doesn't have an __init__() with args, only subclasses do
-            self._signer = SignerCls(  # type: ignore[call-arg]
-                botocore.credentials.Credentials(
+            self._signer = SignerCls(
+                botocore.credentials.Credentials(  # type: ignore[call-arg]
                     aws_access_key_id, aws_secret_access_key, aws_session_token
                 )
             )
 
-        _http_handler = build_from_crawler(HTTP11DownloadHandler, crawler)
+        _http_handler: BaseDownloadHandler = build_from_crawler(
+            load_object(crawler.settings.getwithbase("DOWNLOAD_HANDLERS")["https"]),
+            crawler,
+        )
         self._download_http = _http_handler.download_request
 
     async def download_request(self, request: Request) -> Response:
         p = urlparse_cached(request)
-        scheme = "https" if request.meta.get("is_secure") else "http"
+        if request.meta.get("is_secure") is False:
+            warnings.warn(
+                "Passing is_secure=False for s3:// requests is deprecated."
+                " In future Scrapy releases this flag will be ignored.",
+                ScrapyDeprecationWarning,
+                stacklevel=2,
+            )
+            scheme = "http"
+        else:
+            scheme = "https"
         bucket = p.hostname
         path = p.path + "?" + p.query if p.query else p.path
         url = f"{scheme}://{bucket}.s3.amazonaws.com{path}"
@@ -54,10 +66,15 @@ class S3DownloadHandler(BaseDownloadHandler):
         else:
             import botocore.awsrequest  # noqa: PLC0415
 
+            # AWSRequest takes a mapping, so values of the same header are
+            # joined with commas.
+            headers: dict[str, list[str]] = {}
+            for name, value in request.headers.to_tuple_list():
+                headers.setdefault(name, []).append(value)
             awsrequest = botocore.awsrequest.AWSRequest(
                 method=request.method,
                 url=f"{scheme}://s3.amazonaws.com/{bucket}{path}",
-                headers=request.headers.to_unicode_dict(),
+                headers={name: ",".join(values) for name, values in headers.items()},
                 data=request.body,
             )
             assert self._signer

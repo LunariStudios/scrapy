@@ -5,16 +5,16 @@ import cProfile
 import inspect
 import os
 import sys
+import warnings
 from importlib.metadata import entry_points
 from typing import TYPE_CHECKING, ParamSpec
 
 import scrapy
 from scrapy.commands import BaseRunSpiderCommand, ScrapyCommand, ScrapyHelpFormatter
 from scrapy.crawler import AsyncCrawlerProcess, CrawlerProcess
-from scrapy.exceptions import UsageError
-from scrapy.utils.misc import walk_modules
+from scrapy.exceptions import ScrapyDeprecationWarning, UsageError
+from scrapy.utils.misc import walk_modules_iter
 from scrapy.utils.project import get_project_settings, inside_project
-from scrapy.utils.python import garbage_collect
 from scrapy.utils.reactor import _asyncio_reactor_path
 
 if TYPE_CHECKING:
@@ -26,6 +26,7 @@ _P = ParamSpec("_P")
 
 
 class ScrapyArgumentParser(argparse.ArgumentParser):
+    # the return type is list[tuple[Action | None, str, str | None, str | None]] | None on 3.12+
     def _parse_optional(
         self, arg_string: str
     ) -> tuple[argparse.Action | None, str, str | None] | None:
@@ -40,13 +41,13 @@ class ScrapyArgumentParser(argparse.ArgumentParser):
 def _iter_command_classes(module_name: str) -> Iterable[type[ScrapyCommand]]:
     # TODO: add `name` attribute to commands and merge this function with
     # scrapy.utils.spider.iter_spider_classes
-    for module in walk_modules(module_name):
+    for module in walk_modules_iter(module_name):
         for obj in vars(module).values():
             if (
                 inspect.isclass(obj)
                 and issubclass(obj, ScrapyCommand)
                 and obj.__module__ == module.__name__
-                and obj not in (ScrapyCommand, BaseRunSpiderCommand)
+                and obj not in {ScrapyCommand, BaseRunSpiderCommand}
             ):
                 yield obj
 
@@ -66,7 +67,7 @@ def _get_commands_from_entry_points(
     cmds: dict[str, ScrapyCommand] = {}
     for entry_point in entry_points(group=group):
         obj = entry_point.load()
-        if inspect.isclass(obj):
+        if inspect.isclass(obj) and issubclass(obj, ScrapyCommand):
             cmds[entry_point.name] = obj()
         else:
             raise ValueError(f"Invalid entry point {entry_point.name}")
@@ -108,17 +109,24 @@ def _print_header(settings: BaseSettings, inproject: bool) -> None:
 
 def _print_commands(settings: BaseSettings, inproject: bool) -> None:
     _print_header(settings, inproject)
-    print("Usage:")
-    print("  scrapy <command> [options] [args]\n")
-    print("Available commands:")
+    print(
+        "Usage:\n",
+        "  scrapy <command> [options] [args]\n",
+        "Available commands:\n",
+    )
     cmds = _get_commands_dict(settings, inproject)
-    for cmdname, cmdclass in sorted(cmds.items()):
-        print(f"  {cmdname:<13} {cmdclass.short_desc()}")
+    print(
+        "\n".join(
+            f"  {cmdname:<13} {cmdclass.short_desc()}"
+            for cmdname, cmdclass in sorted(cmds.items())
+        )
+    )
     if not inproject:
-        print()
-        print("  [ more ]      More commands available when run from project directory")
-    print()
-    print('Use "scrapy <command> -h" to see more info about a command')
+        print(
+            "\n",
+            "  [ more ]      More commands available when run from project directory",
+        )
+    print("\n", 'Use "scrapy <command> -h" to see more info about a command')
 
 
 def _print_unknown_command_msg(
@@ -141,6 +149,21 @@ def _print_unknown_command(
     _print_header(settings, inproject)
     _print_unknown_command_msg(settings, cmdname, inproject)
     print('Use "scrapy" to see available commands')
+
+
+def _build_parser(
+    cmd: ScrapyCommand, cmdname: str, settings: Settings
+) -> ScrapyArgumentParser:
+    parser = ScrapyArgumentParser(
+        formatter_class=ScrapyHelpFormatter,
+        usage=f"scrapy {cmdname} {cmd.syntax()}",
+        conflict_handler="resolve",
+        description=cmd.long_desc(),
+    )
+    settings.setdict(cmd.default_settings, priority="command")
+    cmd.settings = settings
+    cmd.add_options(parser)
+    return parser
 
 
 def _run_print_help(
@@ -184,22 +207,21 @@ def execute(argv: list[str] | None = None, settings: Settings | None = None) -> 
         sys.exit(2)
 
     cmd = cmds[cmdname]
-    parser = ScrapyArgumentParser(
-        formatter_class=ScrapyHelpFormatter,
-        usage=f"scrapy {cmdname} {cmd.syntax()}",
-        conflict_handler="resolve",
-        description=cmd.long_desc(),
-    )
-    settings.setdict(cmd.default_settings, priority="command")
-    cmd.settings = settings
-    cmd.add_options(parser)
+    parser = _build_parser(cmd, cmdname, settings)
     opts, args = parser.parse_known_args(args=argv[1:])
     _run_print_help(parser, cmd.process_options, args, opts)
 
     if cmd.requires_crawler_process:
-        if settings[
-            "TWISTED_REACTOR"
-        ] == _asyncio_reactor_path and not settings.getbool("FORCE_CRAWLER_PROCESS"):
+        if force_crawler_process := settings.getbool("FORCE_CRAWLER_PROCESS"):
+            warnings.warn(
+                "The FORCE_CRAWLER_PROCESS setting is deprecated.",
+                ScrapyDeprecationWarning,
+                stacklevel=2,
+            )
+        if (
+            settings["TWISTED_REACTOR"] == _asyncio_reactor_path
+            and not force_crawler_process
+        ) or not settings.getbool("TWISTED_REACTOR_ENABLED"):
             cmd.crawler_process = AsyncCrawlerProcess(settings)
         else:
             cmd.crawler_process = CrawlerProcess(settings)
@@ -217,20 +239,12 @@ def _run_command(cmd: ScrapyCommand, args: list[str], opts: argparse.Namespace) 
 def _run_command_profiled(
     cmd: ScrapyCommand, args: list[str], opts: argparse.Namespace
 ) -> None:
-    if opts.profile:
-        sys.stderr.write(f"scrapy: writing cProfile stats to {opts.profile!r}\n")
+    sys.stderr.write(f"scrapy: writing cProfile stats to {opts.profile!r}\n")
     loc = locals()
     p = cProfile.Profile()
     p.runctx("cmd.run(args, opts)", globals(), loc)
-    if opts.profile:
-        p.dump_stats(opts.profile)
+    p.dump_stats(opts.profile)
 
 
 if __name__ == "__main__":
-    try:
-        execute()
-    finally:
-        # Twisted prints errors in DebugInfo.__del__, but PyPy does not run gc.collect() on exit:
-        # http://doc.pypy.org/en/latest/cpython_differences.html
-        # ?highlight=gc.collect#differences-related-to-garbage-collection-strategies
-        garbage_collect()
+    execute()

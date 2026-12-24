@@ -3,31 +3,53 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
+import math
 import time
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterable
-from typing import TYPE_CHECKING, Any, Concatenate, ParamSpec, TypeVar
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Concatenate,
+    Generic,
+    ParamSpec,
+    Self,
+    TypeVar,
+    TypeVarTuple,
+)
 
 from twisted.internet.defer import Deferred
-from twisted.internet.task import LoopingCall
+from twisted.internet.task import LoopingCall, deferLater
+from twisted.internet.threads import deferToThread
 
 from scrapy.utils.asyncgen import as_async_generator
-from scrapy.utils.reactor import is_asyncio_reactor_installed, is_reactor_installed
+from scrapy.utils.reactor import _is_asyncio_reactor_installed, is_reactor_installed
 
 if TYPE_CHECKING:
     from twisted.internet.base import DelayedCall
 
-    # typing.Self, typing.TypeVarTuple and typing.Unpack require Python 3.11
-    from typing_extensions import Self, TypeVarTuple, Unpack
-
-    _Ts = TypeVarTuple("_Ts")
-
 
 _T = TypeVar("_T")
 _P = ParamSpec("_P")
+_Ts = TypeVarTuple("_Ts")
 
 
 logger = logging.getLogger(__name__)
+
+
+def _has_running_loop() -> bool:
+    """Check if there is a running asyncio event loop in the current thread.
+
+    Can't easily check for an installed but not running one, and if we
+    checked that there could be false positives due to some 3rd-party code
+    installing it as a side effect (e.g. by calling get_event_loop()).
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
 
 
 def is_asyncio_available() -> bool:
@@ -42,21 +64,10 @@ def is_asyncio_available() -> bool:
     ``False`` if a different reactor is installed, and raises a
     :exc:`RuntimeError` if no reactor is installed.
 
-    Code that doesn't directly require a Twisted reactor should use this
-    function while code that requires
-    :class:`~twisted.internet.asyncioreactor.AsyncioSelectorReactor` should use
-    :func:`~scrapy.utils.reactor.is_asyncio_reactor_installed`.
-
-    When this returns ``True``, an asyncio loop is installed and used by
-    Scrapy. It's possible to call functions that require it, such as
-    :func:`asyncio.sleep`, and await on :class:`asyncio.Future` objects in
-    Scrapy-related code.
-
-    When this returns ``False``, a non-asyncio Twisted reactor is installed.
-    It's not possible to use asyncio features that require an asyncio event
-    loop or await on :class:`asyncio.Future` objects in Scrapy-related code,
-    but it's possible to await on :class:`~twisted.internet.defer.Deferred`
-    objects.
+    The case when this function returns ``False`` is deprecated, and in a
+    future Scrapy version this function will always return ``True``. Use it
+    only if you need to support non-asyncio reactors or if you want to provide
+    a better error message on those.
 
     .. note:: As this function uses :func:`asyncio.get_running_loop()`, it will
         only detect the event loop if called in the same thread and from the
@@ -64,20 +75,12 @@ def is_asyncio_available() -> bool:
         calling it from code such as spiders and Scrapy components, if Scrapy
         is run using one of the supported ways).
 
-    .. versionchanged:: VERSION
+    .. versionchanged:: 2.15.0
         This function now also returns ``True`` if there is a running asyncio
         loop, even if no Twisted reactor is installed.
     """
 
-    # Check if there is a running asyncio loop.
-    # Can't easily check for an installed but not running one, and if we
-    # checked that there could be false positives due to some 3rd-party code
-    # installing it as a side effect (e.g. by calling get_event_loop()).
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        pass
-    else:
+    if _has_running_loop():
         return True
 
     # Check if there is an installed asyncio reactor (it doesn't need to be
@@ -88,7 +91,34 @@ def is_asyncio_available() -> bool:
             " or running asyncio loop."
         )
 
-    return is_asyncio_reactor_installed()
+    return _is_asyncio_reactor_installed()
+
+
+def _get_running_or_installed_loop() -> asyncio.AbstractEventLoop:
+    """Return the event loop to use, even if it isn't running yet.
+
+    This is the loop running in the current thread or, if there is none, the
+    loop of the installed asyncio Twisted reactor, which exists before the
+    reactor starts. If there is neither, raise :exc:`RuntimeError`.
+
+    Unlike :func:`asyncio.get_event_loop`, this doesn't use the current event
+    loop of the calling thread, which can be a different loop or none.
+    """
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+
+    if not is_reactor_installed() or not _is_asyncio_reactor_installed():
+        raise RuntimeError(
+            "There is no running asyncio event loop and no installed asyncio"
+            " Twisted reactor."
+        )
+
+    from twisted.internet import reactor
+
+    loop: asyncio.AbstractEventLoop = reactor._asyncioEventloop
+    return loop
 
 
 async def _parallel_asyncio(
@@ -101,37 +131,36 @@ async def _parallel_asyncio(
     """Execute a callable over the objects in the given iterable, in parallel,
     using no more than ``count`` concurrent calls.
 
-    This function is only used in
-    :meth:`scrapy.core.scraper.Scraper.handle_spider_output_async` and so it
-    assumes that neither *callable* nor iterating *iterable* will raise an
-    exception.
+    Tasks are created on demand, one per item, so that a *count* much larger
+    than the amount of work does not cost anything.
+
+    Exceptions raised by *callable_* are logged. If this coroutine is
+    cancelled, or iterating *iterable* raises an exception, the calls in
+    progress are cancelled; an exception from *iterable* is raised in an
+    :exc:`ExceptionGroup`.
     """
-    queue: asyncio.Queue[_T | None] = asyncio.Queue(count * 2)
+    semaphore = asyncio.Semaphore(count)
 
-    async def worker() -> None:
-        while True:
-            item = await queue.get()
-            if item is None:
-                break
-            try:
-                await callable_(item, *args, **kwargs)
-            finally:
-                queue.task_done()
+    async def work(item: _T) -> None:
+        try:
+            await callable_(item, *args, **kwargs)
+        except Exception:
+            logger.exception("Error processing an item")
+        finally:
+            semaphore.release()
 
-    async def fill_queue() -> None:
+    async with asyncio.TaskGroup() as tg:
         async for item in as_async_generator(iterable):
-            await queue.put(item)
-        for _ in range(count):
-            await queue.put(None)
-
-    fill_task = asyncio.create_task(fill_queue())
-    work_tasks = [asyncio.create_task(worker()) for _ in range(count)]
-    await asyncio.wait([fill_task, *work_tasks])
+            await semaphore.acquire()
+            tg.create_task(work(item))
 
 
-class AsyncioLoopingCall:
+class AsyncioLoopingCall(Generic[_P, _T]):
     """A simple implementation of a periodic call using asyncio, keeping
-    some API and behavior compatibility with the Twisted ``LoopingCall``.
+    some API and behavior compatibility with
+    :class:`~twisted.internet.task.LoopingCall`.
+
+    .. versionadded:: 2.14.0
 
     The function is called every *interval* seconds, independent of the finish
     time of the previous call. If the function  is still running when it's time
@@ -144,7 +173,7 @@ class AsyncioLoopingCall:
         self._func: Callable[_P, _T] = func
         self._args: tuple[Any, ...] = args
         self._kwargs: dict[str, Any] = kwargs
-        self._task: asyncio.Task | None = None
+        self._task: asyncio.Task[None] | None = None
         self.interval: float | None = None
         self._start_time: float | None = None
 
@@ -168,24 +197,32 @@ class AsyncioLoopingCall:
             raise ValueError("Interval must be greater than 0")
 
         self.interval = interval
-        self._start_time = time.time()
+        self._start_time = start_time = time.monotonic()
         if now:
             self._call()
-        loop = asyncio.get_event_loop()
-        self._task = loop.create_task(self._loop())
+        loop = _get_running_or_installed_loop()
+        self._task = loop.create_task(self._loop(start_time))
 
-    def _to_sleep(self) -> float:
-        """Return the time to sleep until the next call."""
+    def _next_boundary(self, boundary: float) -> float:
+        """Return the first interval boundary that is later than both
+        *boundary* and the current time.
+
+        The event loop may wake the looping call up slightly before
+        :func:`time.monotonic` reaches a boundary, as its timers use
+        ``loop.time()``, which may have a coarser resolution.
+
+        See also https://github.com/tornadoweb/tornado/issues/2333.
+        """
         assert self.interval is not None
-        assert self._start_time is not None
-        now = time.time()
-        running_for = now - self._start_time
-        return self.interval - (running_for % self.interval)
+        passed = max(math.floor((time.monotonic() - boundary) / self.interval), 0)
+        return boundary + (passed + 1) * self.interval
 
-    async def _loop(self) -> None:
-        """Run an infinite loop that calls the function periodically."""
+    async def _loop(self, boundary: float) -> None:
+        """Run an infinite loop that calls the function periodically, on the
+        interval boundaries that follow *boundary*."""
         while self.running:
-            await asyncio.sleep(self._to_sleep())
+            boundary = self._next_boundary(boundary)
+            await asyncio.sleep(boundary - time.monotonic())
             self._call()
 
     def stop(self) -> None:
@@ -212,11 +249,18 @@ class AsyncioLoopingCall:
 
 def create_looping_call(
     func: Callable[_P, _T], *args: _P.args, **kwargs: _P.kwargs
-) -> AsyncioLoopingCall | LoopingCall:
+) -> AsyncioLoopingCall[_P, _T] | LoopingCall:
     """Create an instance of a looping call class.
 
-    This creates an instance of :class:`AsyncioLoopingCall` or
-    :class:`LoopingCall`, depending on whether asyncio support is available.
+    .. versionadded:: 2.14.0
+
+    This creates an instance of
+    :class:`scrapy.utils.asyncio.AsyncioLoopingCall` or
+    :class:`twisted.internet.task.LoopingCall`, depending on whether asyncio
+    support is available.
+
+    Use this function only if you need to support non-asyncio reactors. It will
+    be deprecated in a later Scrapy version.
     """
     if is_asyncio_available():
         return AsyncioLoopingCall(func, *args, **kwargs)
@@ -224,25 +268,36 @@ def create_looping_call(
 
 
 def call_later(
-    delay: float, func: Callable[[Unpack[_Ts]], object], *args: Unpack[_Ts]
+    delay: float, func: Callable[[*_Ts], object], *args: *_Ts
 ) -> CallLaterResult:
     """Schedule a function to be called after a delay.
 
-    This uses either ``loop.call_later()`` or ``reactor.callLater()``, depending
-    on whether asyncio support is available.
+    .. versionadded:: 2.14.0
+
+    This uses either :meth:`asyncio.loop.call_later` or
+    :meth:`reactor.callLater() <twisted.internet.base.ReactorBase.callLater>`,
+    depending on whether asyncio support is available.
+
+    Use this function only if you need to support non-asyncio reactors. It will
+    be deprecated in a later Scrapy version.
     """
     if is_asyncio_available():
-        loop = asyncio.get_event_loop()
+        loop = _get_running_or_installed_loop()
         return CallLaterResult.from_asyncio(loop.call_later(delay, func, *args))
 
     from twisted.internet import reactor
 
-    return CallLaterResult.from_twisted(reactor.callLater(delay, func, *args))
+    context = contextvars.copy_context()
+    return CallLaterResult.from_twisted(
+        reactor.callLater(delay, context.run, func, *args)
+    )
 
 
 class CallLaterResult:
     """An universal result for :func:`call_later`, wrapping either
     :class:`asyncio.TimerHandle` or :class:`twisted.internet.base.DelayedCall`.
+
+    .. versionadded:: 2.14.0
 
     The provided API is close to the :class:`asyncio.TimerHandle` one: there is
     no ``active()`` (as there is no such public API in
@@ -278,3 +333,47 @@ class CallLaterResult:
         elif self._delayed_call and self._delayed_call.active():
             self._delayed_call.cancel()
             self._delayed_call = None
+
+
+async def sleep(seconds: float) -> None:
+    """Sleep for *seconds*.
+
+    .. versionadded:: 2.18.0
+
+    This uses either :func:`asyncio.sleep` or
+    :func:`twisted.internet.task.deferLater`, depending on whether asyncio
+    support is available.
+
+    Use this function only if you need to support non-asyncio reactors. It will
+    be deprecated in a later Scrapy version.
+    """
+    if is_asyncio_available():
+        await asyncio.sleep(seconds)
+        return
+
+    from twisted.internet import reactor
+
+    await deferLater(reactor, seconds)
+
+
+async def run_in_thread(
+    func: Callable[_P, _T], *args: _P.args, **kwargs: _P.kwargs
+) -> _T:
+    """Call a function in a thread and return its result as a coroutine.
+
+    .. versionadded:: 2.15.0
+
+    This uses either :func:`asyncio.to_thread` or
+    :func:`twisted.internet.threads.deferToThread`, depending on whether
+    asyncio support is available.
+
+    Use this function only if you need to support non-asyncio reactors. It will
+    be deprecated in a later Scrapy version.
+    """
+    if is_asyncio_available():
+        return await asyncio.to_thread(func, *args, **kwargs)
+
+    # circular import
+    from scrapy.utils.defer import maybe_deferred_to_future  # noqa: PLC0415
+
+    return await maybe_deferred_to_future(deferToThread(func, *args, **kwargs))
